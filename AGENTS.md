@@ -19,6 +19,7 @@ winsentinel/
   security.py      — collectors (psutil, WMI, Task Scheduler COM, winreg, hosts) -> SecurityScan
   rules.py         — pure functions: SecurityScan -> findings (critical / warning / info)
   tailscale.py     — Tailscale CLI (status / lock status --json): locate safely, parse
+  secrets.py       — plaintext secret scan of user-chosen folders (file, line, kind; never values)
   indicators.py    — miner names, pool domains, ports, remote-access tools, suspicious commands
   capture.py       — raw-socket packet capture (SIO_RCVALL), DNS question parsing, .pcap writer
   temperature.py   — WMI sensors (LibreHardwareMonitor > OpenHardwareMonitor > ACPI), CSV, alerts
@@ -63,6 +64,7 @@ scripts/generate_icon.py — assets/icon.ico + icon.png from desktop.render_icon
 - Every finding has a stable `key` (no PIDs) so users can trust (ignore) it; `evaluate()` keeps one finding per key, the most severe.
 - Severity: critical = very likely malicious; warning = needs a look; info = worth knowing. Report severity: alert if any critical, notice if any warning.
 - Heuristics must stay cheap to override: anything that can be legitimate is a warning, not critical.
+- Secrets never leave `secrets.scan_text()`: findings, logs, reports and emails carry the file, line numbers and kind only. Test new kinds for the value's absence.
 - A missing source (Tailscale not installed, UPnP off) is "no data": an empty result, not an error and not a finding. Use `security.is_tailscale()` for Tailscale addresses; never repeat the ranges.
 
 ## Updates and installer

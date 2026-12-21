@@ -108,3 +108,19 @@ def test_short_capture(monkeypatch):
         pytest.skip("no network")
     summary = capture.capture(2, found[0], Context())
     assert summary.error == "" and Path(summary.file).exists()
+
+
+def test_task_principals_and_permissions(tmp_path):
+    from winsentinel import rules
+
+    tasks = security._tasks()
+    assert tasks and all({"user_id", "run_level", "workdir"} <= set(t) for t in tasks)
+    admins = security._admins()
+    assert admins and all(m["sid"].startswith("S-1-5-") for m in admins)
+    notepad = str(winapi.system_root() / "System32" / "notepad.exe")
+    writers = security.write_access(notepad)
+    assert not [e for e in writers if rules.non_admin_writer(e, admins)]
+    mine = tmp_path / "job.py"
+    mine.write_text("print('hi')")
+    assert security.write_access(str(mine))[0]["owner"]
+    assert isinstance(security.task_acls(tasks[:20]), dict)

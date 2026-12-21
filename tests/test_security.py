@@ -341,3 +341,197 @@ def test_scan_records_tailnet_peers_when_running(monkeypatch):
     second = security.scan(Context(), lan_sweep=False)
     assert [f.key for f in second.findings] == ["tailnet-peer:nNew"]
     assert not second.peers_baselined
+
+
+# --- Scheduled-task privilege audit --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "task, expected",
+    [
+        (
+            {"execute": r"C:\Python312\python.exe", "arguments": r"-u C:\Scripts\sync.py --x"},
+            [r"C:\Python312\python.exe", r"C:\Scripts\sync.py"],
+        ),
+        (
+            {"execute": "pythonw.exe", "arguments": "-X utf8 job.py", "workdir": r"D:\jobs"},
+            [r"C:\Windows\System32\pythonw.exe", r"D:\jobs\job.py"],
+        ),
+        ({"execute": "python", "arguments": "-m mypkg.run"}, [r"C:\Windows\System32\python"]),
+        ({"execute": "py.exe", "arguments": "rel.py"}, [r"C:\Windows\System32\py.exe"]),
+        (
+            {
+                "execute": "powershell.exe",
+                "arguments": r'-NoProfile -ExecutionPolicy Bypass -File "C:\My Scripts\b.ps1"',
+            },
+            [r"C:\Windows\System32\powershell.exe", r"C:\My Scripts\b.ps1"],
+        ),
+        (
+            {"execute": "pwsh.exe", "arguments": r"-Command & 'C:\Tools\run.ps1' -Fast"},
+            [r"C:\Windows\System32\pwsh.exe", r"C:\Tools\run.ps1"],
+        ),
+        (
+            {"execute": "cmd.exe", "arguments": r'/c "C:\Scripts\nightly.bat" arg'},
+            [r"C:\Windows\System32\cmd.exe", r"C:\Scripts\nightly.bat"],
+        ),
+        (
+            {
+                "execute": "%SystemRoot%\\System32\\cmd.exe",
+                "arguments": r"/c C:\Python312\python.exe C:\Scripts\a.py",
+            },
+            [r"C:\Windows\System32\cmd.exe", r"C:\Python312\python.exe", r"C:\Scripts\a.py"],
+        ),
+        (
+            {"execute": "wscript.exe", "arguments": r"//B //Nologo C:\Scripts\x.vbs"},
+            [r"C:\Windows\System32\wscript.exe", r"C:\Scripts\x.vbs"],
+        ),
+        (
+            {"execute": r"C:\Program Files\App\app.exe", "arguments": "--tray"},
+            [r"C:\Program Files\App\app.exe"],
+        ),
+        ({"execute": "", "arguments": "x"}, []),
+    ],
+)
+def test_task_targets(task, expected, monkeypatch):
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    assert security.task_targets(task) == expected
+
+
+def test_task_acls_checks_each_file_and_folder_once(monkeypatch):
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    monkeypatch.setattr(security.Path, "exists", lambda self: True)
+    asked = []
+
+    def write_access(path):
+        asked.append(path)
+        if path.endswith("broken.py"):
+            raise OSError("access denied")
+        return [{"sid": "S-1-5-32-545", "name": "BUILTIN\\Users", "mask": 0x2}]
+
+    monkeypatch.setattr(security, "write_access", write_access)
+    tasks = [
+        {"execute": r"C:\Py\python.exe", "arguments": r"C:\S\a.py"},
+        {"execute": r"C:\Py\python.exe", "arguments": r"C:\S\broken.py"},
+    ]
+    acls = security.task_acls(tasks)
+    assert asked == [r"C:\Py\python.exe", r"C:\Py", r"C:\S\a.py", r"C:\S", r"C:\S\broken.py"]
+    assert set(acls) == {r"c:\py\python.exe", r"c:\py", r"c:\s\a.py", r"c:\s"}
+
+
+class FakeSD:
+    def __init__(self, owner, aces):
+        self.owner, self.aces = owner, aces
+
+    def GetSecurityDescriptorOwner(self):
+        return self.owner
+
+    def GetSecurityDescriptorDacl(self):
+        if self.aces is None:
+            return None
+        aces = self.aces
+        return type(
+            "Dacl", (), {"GetAceCount": lambda s: len(aces), "GetAce": lambda s, i: aces[i]}
+        )()
+
+
+def fake_win32security(sd):
+    import types
+
+    names = {
+        "S-1-5-32-544": ("Administrators", "BUILTIN"),
+        "S-1-5-32-545": ("Users", "BUILTIN"),
+        "S-1-5-18": ("SYSTEM", "NT AUTHORITY"),
+    }
+
+    def lookup(server, sid):
+        if sid not in names:
+            raise OSError("none mapped")
+        return (*names[sid], 1)
+
+    return types.SimpleNamespace(
+        SE_FILE_OBJECT=1,
+        DACL_SECURITY_INFORMATION=4,
+        OWNER_SECURITY_INFORMATION=1,
+        GetNamedSecurityInfo=lambda path, kind, info: sd,
+        ConvertSidToStringSid=lambda sid: sid,
+        ConvertStringSidToSid=lambda text: text,
+        LookupAccountSid=lookup,
+    )
+
+
+def test_write_access_lists_writers_and_owner(monkeypatch):
+    import sys
+
+    read_execute = 0x1200A9
+    aces = [
+        ((0, 0), 0x1F01FF, "S-1-5-18"),
+        ((0, 0), read_execute, "S-1-5-32-545"),
+        ((0, 0), 0x1301BF, "S-1-5-11"),  # Modify
+        ((0, 0x8), 0x10000000, "S-1-3-0"),  # inherit-only: not this object
+        ((1, 0), 0x1F01FF, "S-1-1-0"),  # deny ACE
+    ]
+    monkeypatch.setitem(
+        sys.modules, "win32security", fake_win32security(FakeSD("S-1-5-32-544", aces))
+    )
+    found = security.write_access(r"C:\S\a.py")
+    assert [(e["sid"], e.get("owner", False)) for e in found] == [
+        ("S-1-5-32-544", True),
+        ("S-1-5-18", False),
+        ("S-1-5-11", False),
+    ]
+    assert found[0]["name"] == "BUILTIN\\Administrators" and found[2]["name"] == "S-1-5-11"
+
+    monkeypatch.setitem(sys.modules, "win32security", fake_win32security(FakeSD("S-1-5-18", None)))
+    assert security.write_access(r"C:\S\a.py")[1]["sid"] == "S-1-1-0"
+
+
+def test_admins_collector(monkeypatch):
+    import sys
+    import types
+
+    pages = iter(
+        [
+            ([{"domainandname": "HOST\\Administrator", "sid": "S-1-5-21-1-2-3-500"}], 2, 7),
+            ([{"domainandname": "HOST\\gabriel", "sid": "S-1-5-21-1-2-3-1001"}], 2, 0),
+        ]
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "win32net",
+        types.SimpleNamespace(NetLocalGroupGetMembers=lambda s, g, level, resume: next(pages)),
+    )
+    monkeypatch.setitem(sys.modules, "win32security", fake_win32security(None))
+    assert security._admins() == [
+        {"name": "HOST\\Administrator", "sid": "S-1-5-21-1-2-3-500"},
+        {"name": "HOST\\gabriel", "sid": "S-1-5-21-1-2-3-1001"},
+    ]
+
+
+def test_tasks_collector_reads_the_principal(monkeypatch):
+    import types
+
+    action = types.SimpleNamespace(
+        Type=0, Path=r"C:\Py\python.exe", Arguments="job.py", WorkingDirectory=r"C:\S"
+    )
+    principal = types.SimpleNamespace(UserId="HOST\\gabriel", GroupId=None, LogonType=3, RunLevel=1)
+    task = types.SimpleNamespace(
+        Path="\\Sync",
+        Enabled=True,
+        Definition=types.SimpleNamespace(Actions=[action], Principal=principal),
+    )
+    root = types.SimpleNamespace(GetTasks=lambda flags: [task], GetFolders=lambda flags: [])
+    service = types.SimpleNamespace(Connect=lambda: None, GetFolder=lambda path: root)
+    monkeypatch.setattr(security.wmi, "dispatch", lambda progid: service)
+    assert security._tasks() == [
+        {
+            "name": "\\Sync",
+            "state": "Ready",
+            "execute": r"C:\Py\python.exe",
+            "arguments": "job.py",
+            "workdir": r"C:\S",
+            "user_id": "HOST\\gabriel",
+            "group_id": "",
+            "logon_type": 3,
+            "run_level": 1,
+        }
+    ]

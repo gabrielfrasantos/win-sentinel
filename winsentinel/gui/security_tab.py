@@ -6,11 +6,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
+    QListWidget,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -31,6 +36,53 @@ CONNECTION_COLUMNS = ("Program", "PID", "Remote address", "Port", "Name", "Direc
 DEVICE_COLUMNS = ("IP", "MAC", "Name", "First seen", "")
 AUTOSTART_COLUMNS = ("Source", "Name", "Signature", "Command")
 TRUSTED = QColor(128, 128, 128, 40)
+
+
+class SecretFoldersDialog(QDialog):
+    """Folders the scan searches for plaintext secrets (API keys, tokens, passwords)."""
+
+    def __init__(self, parent: QWidget, folders: list[str]) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Secret scan folders")
+        self.list = QListWidget()
+        self.list.addItems(folders)
+        add = QPushButton("Add folder...")
+        add.clicked.connect(self._add)
+        remove = QPushButton("Remove")
+        remove.clicked.connect(self._remove)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        row = QHBoxLayout()
+        row.addWidget(add)
+        row.addWidget(remove)
+        row.addStretch(1)
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            widgets.note(
+                "Each scan looks in these folders (and their subfolders) for files that hold "
+                "API keys, tokens or passwords in plain text, such as the folders of your "
+                "scheduled scripts. Findings name the file, line and kind of secret, never "
+                "the secret itself."
+            )
+        )
+        layout.addWidget(self.list)
+        layout.addLayout(row)
+        layout.addWidget(buttons)
+
+    def _add(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Folder to scan for secrets")
+        if folder and not self.list.findItems(folder, Qt.MatchFlag.MatchExactly):
+            self.list.addItem(folder)
+
+    def _remove(self) -> None:
+        for item in self.list.selectedItems():
+            self.list.takeItem(self.list.row(item))
+
+    def folders(self) -> list[str]:
+        return [self.list.item(i).text() for i in range(self.list.count())]
 
 
 class SecurityTab(QWidget):
@@ -58,6 +110,11 @@ class SecurityTab(QWidget):
         self.lan_check = QCheckBox("Look for devices on my network")
         self.lan_check.setChecked(bool(s["lan_sweep"]))
         self.lan_check.toggled.connect(self._save_options)
+        self.secrets_btn = QPushButton("Secret scan folders...")
+        self.secrets_btn.setToolTip(
+            "Folders to search for API keys, tokens and passwords stored in plain text."
+        )
+        self.secrets_btn.clicked.connect(self._edit_secret_folders)
         self.defender_btn = QPushButton("Defender quick scan")
         self.defender_btn.clicked.connect(self.defender_scan)
         self.summary = QLabel("Scan to check for crypto-miners, spyware and remote access.")
@@ -67,6 +124,7 @@ class SecurityTab(QWidget):
         top.addWidget(self.capture_check)
         top.addWidget(self.capture_seconds)
         top.addWidget(self.lan_check)
+        top.addWidget(self.secrets_btn)
         top.addStretch(1)
         top.addWidget(self.defender_btn)
 
@@ -125,15 +183,23 @@ class SecurityTab(QWidget):
             }
         )
 
+    def _edit_secret_folders(self) -> None:
+        dialog = SecretFoldersDialog(self, settings.load_settings()["secret_scan_folders"])
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            settings.save_settings({"secret_scan_folders": dialog.folders()})
+
     def scan(self) -> None:
         seconds = self.capture_seconds.value() if self.capture_check.isChecked() else None
         if seconds and not winapi.is_admin():
             seconds = None
         lan = self.lan_check.isChecked()
+        folders = list(settings.load_settings()["secret_scan_folders"])
         self.summary.setText("Scanning...")
         self._window.controller.start(
             "Security scan",
-            lambda ctx: security.scan(ctx, capture_seconds=seconds, lan_sweep=lan),
+            lambda ctx: security.scan(
+                ctx, capture_seconds=seconds, lan_sweep=lan, secret_folders=folders
+            ),
             self._on_scanned,
         )
 
