@@ -1599,10 +1599,12 @@ def scan(
     capture_seconds: int | None = None,
     lan_sweep: bool = True,
     secret_folders: Iterable[str] = (),
+    role: str = "standalone",
 ) -> SecurityScan:
     """Run every check and evaluate the findings. Known network devices are updated in
     state.json; ``capture_seconds`` adds a packet capture (needs administrator);
-    ``secret_folders`` are searched for plaintext secrets."""
+    ``secret_folders`` are searched for plaintext secrets; ``role`` (host / client /
+    standalone) adds that role's checks."""
     from winsentinel import rules
 
     result = SecurityScan()
@@ -1682,7 +1684,7 @@ def scan(
             if result.capture.error:
                 result.errors.append(result.capture.error)
 
-    result.findings = rules.evaluate(result, own_pid=os.getpid())
+    result.findings = rules.evaluate(result, own_pid=os.getpid(), role=role)
     for f in result.findings:
         ctx.item(f)
     logger.info(

@@ -12,14 +12,25 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from winsentinel import paths
+from winsentinel import paths, winapi
 
 logger = logging.getLogger(__name__)
 
 OK, NOTICE, ALERT, ERROR = "ok", "notice", "alert", "error"
 SEVERITY_ORDER = {OK: 0, NOTICE: 1, ALERT: 2, ERROR: 3}
 REPORT_RETENTION = dt.timedelta(days=180)
-REPORT_NAME = re.compile(r"\d{8}-\d{6}-[A-Za-z0-9_-]+\.txt")
+REPORT_NAME = re.compile(r"\d{8}-\d{6}-[A-Za-z0-9_-]+\.txt")  # also matches older names
+
+
+def file_label(text: str) -> str:
+    """A computer name made safe for a file name."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", text).strip("_") or "PC"
+
+
+def report_name(report: Report, computer: str) -> str:
+    """``YYYYMMDD-HHMMSS-COMPUTER-job.txt``: the computer name tells reports copied from
+    several machines apart."""
+    return f"{report.created:%Y%m%d-%H%M%S}-{file_label(computer)}-{report.job}.txt"
 
 
 class Cancelled(Exception):
@@ -92,7 +103,7 @@ def error_report(job: str, label: str, error: BaseException) -> Report:
 def save_report(report: Report) -> Path:
     """Write the report to reports/ and drop reports older than REPORT_RETENTION."""
     folder = paths.reports_dir()
-    path = folder / f"{report.created:%Y%m%d-%H%M%S}-{report.job}.txt"
+    path = folder / report_name(report, winapi.computer_name())
     with paths.create(path) as f:
         f.write(report.text())
     cutoff = (dt.datetime.now() - REPORT_RETENTION).timestamp()

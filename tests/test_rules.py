@@ -801,3 +801,60 @@ def test_new_group_members():
     assert "Administrators: HOST\\helper" in found[0].title
     assert "Remote Desktop Users: S-1-5-21-1-2-3-1006" in found[1].title
     assert rules.group_members(SecurityScan()) == []
+
+
+RDP_OFF = {"rdp": {"fDenyTSConnections": 1}}
+TS_STOPPED = {"installed": True, "backend": "Stopped", "peers": []}
+TS_MISSING = {"installed": False, "backend": "", "peers": []}
+
+
+def role_keys(role, registry, tailscale):
+    info = SystemInfo(registry=registry, tailscale=tailscale)
+    return {f.key: f.severity for f in rules.role_checks(info, role)}
+
+
+@pytest.mark.parametrize(
+    "role, registry, tailscale, expected",
+    [
+        # client: RDP on and Tailscale down are both warnings
+        (
+            "client",
+            RDP_ON,
+            TS_STOPPED,
+            {"role-client:rdp-enabled": "warning", "role-client:tailscale:stopped": "warning"},
+        ),
+        ("client", RDP_OFF, TS_MISSING, {"role-client:tailscale:missing": "warning"}),
+        ("client", RDP_OFF, TS_RUNNING, {}),
+        # host: RDP off is worth knowing; RDP on is the point
+        ("host", RDP_OFF, TS_RUNNING, {"role-host:rdp-off": "info"}),
+        ("host", RDP_ON, TS_STOPPED, {}),
+        # standalone adds nothing
+        ("standalone", RDP_ON, TS_MISSING, {}),
+        ("standalone", RDP_OFF, TS_STOPPED, {}),
+        # missing data: no RDP registry value, no Tailscale data -> no role finding
+        ("client", {}, None, {}),
+        ("host", {}, None, {}),
+    ],
+)
+def test_role_checks(role, registry, tailscale, expected):
+    assert role_keys(role, registry, tailscale) == expected
+
+
+def test_evaluate_selects_rules_by_role():
+    scan = SecurityScan(info=SystemInfo(registry=RDP_ON, tailscale=TS_RUNNING))
+
+    def found(role):
+        return {f.key for f in rules.evaluate(scan, role=role)}
+
+    roles = {r: {k for k in found(r) if k.startswith("role-")} for r in rules_roles()}
+    assert roles == {"host": set(), "client": {"role-client:rdp-enabled"}, "standalone": set()}
+    # the always-on checks are the same whatever the role
+    base = found("standalone")
+    for role in roles:
+        assert found(role) - roles[role] == base
+
+
+def rules_roles():
+    from winsentinel.settings import ROLES
+
+    return ROLES

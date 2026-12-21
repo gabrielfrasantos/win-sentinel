@@ -193,12 +193,14 @@ class SecurityTab(QWidget):
         if seconds and not winapi.is_admin():
             seconds = None
         lan = self.lan_check.isChecked()
-        folders = list(settings.load_settings()["secret_scan_folders"])
+        saved = settings.load_settings()
+        folders = list(saved["secret_scan_folders"])
+        role = str(saved["role"])
         self.summary.setText("Scanning...")
         self._window.controller.start(
             "Security scan",
             lambda ctx: security.scan(
-                ctx, capture_seconds=seconds, lan_sweep=lan, secret_folders=folders
+                ctx, capture_seconds=seconds, lan_sweep=lan, secret_folders=folders, role=role
             ),
             self._on_scanned,
         )

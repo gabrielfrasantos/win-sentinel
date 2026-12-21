@@ -41,15 +41,29 @@ def test_run_security_uses_saved_options(monkeypatch):
 
     seen = {}
 
-    def fake_scan(ctx, capture_seconds=None, lan_sweep=True, secret_folders=()):
-        seen.update(capture=capture_seconds, lan=lan_sweep, secrets=list(secret_folders))
+    def fake_scan(ctx, capture_seconds=None, lan_sweep=True, secret_folders=(), role=""):
+        seen.update(capture=capture_seconds, lan=lan_sweep, secrets=list(secret_folders), role=role)
         return security.SecurityScan()
 
     monkeypatch.setattr(security, "scan", fake_scan)
     s = settings.load_settings()
-    s.update(security_capture=False, lan_sweep=False, secret_scan_folders=[r"C:\Scripts"])
+    s.update(
+        security_capture=False, lan_sweep=False, secret_scan_folders=[r"C:\Scripts"], role="client"
+    )
     assert jobs.run_security(Context(), s).severity == "ok"
-    assert seen == {"capture": None, "lan": False, "secrets": [r"C:\Scripts"]}
+    assert seen == {"capture": None, "lan": False, "secrets": [r"C:\Scripts"], "role": "client"}
+
+
+def test_deliver_names_the_role_in_the_email(monkeypatch):
+    from winsentinel import emailer
+    from winsentinel.report import Report
+
+    sent = []
+    monkeypatch.setattr(emailer, "send_report", lambda r, when, role="": sent.append(role))
+    s = settings.load_settings()
+    s["role"] = "host"
+    jobs.deliver(Report("security", "Security scan", "b", "ok"), s)
+    assert sent == ["host"]
 
 
 def test_startup_task_xml_is_valid_and_escaped():

@@ -23,6 +23,8 @@ JOB_LABELS = {"clean": "Cleanup", "drivers": "Driver check", "security": "Securi
 FREQUENCIES = ("off", "daily", "weekly", "monthly")
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 EMAIL_WHEN = ("always", "problems", "never")
+# host: accepts Remote Desktop over Tailscale; client: connects to one; standalone: neither
+ROLES = ("host", "client", "standalone")
 
 
 @dataclass(frozen=True)
@@ -133,6 +135,7 @@ DEFAULTS: dict[str, Any] = {
     "email_host": "smtp.gmail.com",
     "email_port": 465,
     "check_updates": True,
+    "role": "standalone",
     "require_signed_updates": True,
 }
 
@@ -164,6 +167,7 @@ _VALID: dict[str, Callable[[object], bool]] = {
     "email_host": lambda v: isinstance(v, str) and bool(v),
     "email_port": _int_in(1, 65535),
     "check_updates": lambda v: isinstance(v, bool),
+    "role": lambda v: v in ROLES,
     "require_signed_updates": lambda v: isinstance(v, bool),
 }
 

@@ -182,6 +182,20 @@ These checks assume Remote Desktop should only be reachable over
 | New device in your tailnet | warning | A Tailscale device not seen before; it can reach this PC. Remove it in the Tailscale admin console if you don't know it. The **first** scan with Tailscale running records every device as known. |
 | Tailnet Lock is off | info | With [Tailnet Lock](https://tailscale.com/kb/1226/tailnet-lock) a new device also needs a signature from one of your trusted devices. |
 
+#### This PC's role
+
+*Settings › App › This PC is the:* tells the scan what the PC is for. The checks above
+run whatever the role; a role adds these. Report emails end with the computer name and
+the role (`… - HOSTPC (host)`), and report files are named
+`YYYYMMDD-HHMMSS-COMPUTER-job.txt`, so reports from both machines can be told apart.
+
+| Role | Finding | Level | What to do |
+|---|---|---|---|
+| Standalone (default) | — | | No extra checks. |
+| Host (accepts Remote Desktop over Tailscale) | Remote Desktop is off, on a PC set up as the host | info | The client can't connect. Turn on *Settings > System > Remote Desktop*, or change the role. |
+| Client (connects to the host) | Remote Desktop is on, on a PC set up as the client | warning | The client only connects out; turn Remote Desktop off so nobody can connect to it. |
+| Client | Tailscale is not installed / not running | warning | The client reaches the host over Tailscale only: install it, start it and sign in. |
+
 ### Baseline hardening
 
 | Finding | Level | What to do |
@@ -232,7 +246,7 @@ junction, and prunes only files with its own names:
 | `settings.json` | everything the GUI saves (schedules, email account without the password, thresholds, trusted findings, secret scan folders) |
 | `state.json` | last runs, known network devices, known tailnet devices, known Administrators and Remote Desktop Users members |
 | `win-sentinel.log` | the log (rotated, 3 × 2 MB) |
-| `reports/` | one text report per run (180 days) |
+| `reports/` | one text report per run, `YYYYMMDD-HHMMSS-COMPUTER-job.txt` (180 days) |
 | `temperature/` | `temp_YYYYMMDD.csv` (30 days) |
 | `captures/` | packet captures (14 days) |
 

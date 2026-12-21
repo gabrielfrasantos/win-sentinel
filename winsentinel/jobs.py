@@ -34,6 +34,7 @@ def run_security(ctx: Context, s: dict[str, Any]) -> Report:
         capture_seconds=seconds,
         lan_sweep=bool(s["lan_sweep"]),
         secret_folders=s["secret_scan_folders"],
+        role=str(s["role"]),
     )
     return security.report(result, s["ignored_findings"])
 
@@ -53,4 +54,4 @@ def deliver(report: Report, s: dict[str, Any] | None = None) -> None:
         logger.info("%s (report: %s)", report.subject, path.name)
     except OSError as e:
         logger.error("Could not save the report: %s", e)
-    emailer.send_report(report, str(s["email_when"]))
+    emailer.send_report(report, str(s["email_when"]), str(s["role"]))
