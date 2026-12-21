@@ -41,15 +41,15 @@ def test_run_security_uses_saved_options(monkeypatch):
 
     seen = {}
 
-    def fake_scan(ctx, capture_seconds=None, lan_sweep=True):
-        seen.update(capture=capture_seconds, lan=lan_sweep)
+    def fake_scan(ctx, capture_seconds=None, lan_sweep=True, secret_folders=()):
+        seen.update(capture=capture_seconds, lan=lan_sweep, secrets=list(secret_folders))
         return security.SecurityScan()
 
     monkeypatch.setattr(security, "scan", fake_scan)
     s = settings.load_settings()
-    s.update(security_capture=False, lan_sweep=False)
+    s.update(security_capture=False, lan_sweep=False, secret_scan_folders=[r"C:\Scripts"])
     assert jobs.run_security(Context(), s).severity == "ok"
-    assert seen == {"capture": None, "lan": False}
+    assert seen == {"capture": None, "lan": False, "secrets": [r"C:\Scripts"]}
 
 
 def test_startup_task_xml_is_valid_and_escaped():

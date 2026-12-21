@@ -29,7 +29,12 @@ def run_drivers(ctx: Context, s: dict[str, Any]) -> Report:
 
 def run_security(ctx: Context, s: dict[str, Any]) -> Report:
     seconds = int(s["capture_seconds"]) if s["security_capture"] else None
-    result = security.scan(ctx, capture_seconds=seconds, lan_sweep=bool(s["lan_sweep"]))
+    result = security.scan(
+        ctx,
+        capture_seconds=seconds,
+        lan_sweep=bool(s["lan_sweep"]),
+        secret_folders=s["secret_scan_folders"],
+    )
     return security.report(result, s["ignored_findings"])
 
 

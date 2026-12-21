@@ -581,3 +581,125 @@ def test_pc_without_rdp_or_tailscale_gets_no_new_findings():
         tailscale={"installed": False, "backend": "", "peers": []},
     )
     assert rules.evaluate(SecurityScan(info=info)) == []
+
+
+# --- Scheduled-task privilege audit --------------------------------------------------
+
+ADMINS = [
+    {"name": "HOST\\Administrator", "sid": "S-1-5-21-1-2-3-500"},
+    {"name": "HOST\\gabriel", "sid": "S-1-5-21-1-2-3-1001"},
+]
+STANDARD_USER = "S-1-5-21-1-2-3-1002"
+LOCKED = [
+    {"sid": "S-1-5-32-544", "name": "BUILTIN\\Administrators", "owner": True},
+    {"sid": "S-1-5-18", "name": "NT AUTHORITY\\SYSTEM", "mask": 0x1F01FF},
+    {"sid": "S-1-5-32-544", "name": "BUILTIN\\Administrators", "mask": 0x1F01FF},
+]
+USERS_CAN_WRITE = [*LOCKED, {"sid": "S-1-5-32-545", "name": "BUILTIN\\Users", "mask": 0x1301BF}]
+SYNC = {
+    "name": "\\Sync",
+    "state": "Ready",
+    "execute": r"C:\Python312\python.exe",
+    "arguments": r"C:\Scripts\sync.py",
+    "user_id": "SYSTEM",
+    "run_level": 0,
+}
+
+
+def task_info(task=SYNC, script=LOCKED, folder=LOCKED, admins=ADMINS, python=LOCKED):
+    return SystemInfo(
+        tasks=[task],
+        admins=admins,
+        task_acls={
+            r"c:\python312\python.exe": python,
+            r"c:\python312": LOCKED,
+            r"c:\scripts\sync.py": script,
+            r"c:\scripts": folder,
+        },
+    )
+
+
+def test_writable_script_under_elevated_task_is_critical():
+    [f] = rules.task_privilege(task_info(script=USERS_CAN_WRITE))
+    assert f.severity == "critical" and f.key == r"task-writable:\sync:c:\scripts\sync.py"
+    assert "BUILTIN\\Users" in f.detail and "runs as SYSTEM" in f.detail
+    assert f.path == r"C:\Scripts\sync.py"
+
+
+def test_locked_down_task_has_no_finding():
+    assert rules.task_privilege(task_info()) == []
+    assert rules.evaluate(SecurityScan(info=task_info())) == []
+
+
+def test_writable_folder_or_interpreter_counts_too():
+    keys = {f.key for f in rules.task_privilege(task_info(folder=USERS_CAN_WRITE))}
+    assert keys == {r"task-writable:\sync:c:\scripts"}
+    owner = [{"sid": STANDARD_USER, "name": "HOST\\kid", "owner": True}]
+    keys = {f.key for f in rules.task_privilege(task_info(python=owner))}
+    assert keys == {r"task-writable:\sync:c:\python312\python.exe"}
+
+
+@pytest.mark.parametrize(
+    "principal, elevated",
+    [
+        ({"user_id": "NT AUTHORITY\\SYSTEM"}, True),
+        ({"user_id": "S-1-5-18"}, True),
+        ({"user_id": "HOST\\gabriel", "run_level": 0}, True),
+        ({"user_id": "gabriel", "run_level": 0}, True),
+        ({"user_id": "HOST\\kid", "run_level": 1}, True),
+        ({"user_id": "", "group_id": "S-1-5-32-544"}, True),
+        ({"user_id": "HOST\\kid", "run_level": 0}, False),
+        ({"user_id": "LOCAL SERVICE", "run_level": 0}, False),
+        ({"user_id": "", "group_id": "S-1-5-32-545", "run_level": 0}, False),
+    ],
+)
+def test_task_elevated(principal, elevated):
+    task = {**SYNC, "run_level": 0, **principal}
+    assert bool(rules.task_elevated(task, ADMINS)) == elevated
+    found = rules.task_privilege(task_info(task=task, script=USERS_CAN_WRITE))
+    assert bool(found) == elevated
+
+
+def test_task_privilege_skips_disabled_tasks_and_unknown_members():
+    disabled = {**SYNC, "state": "Disabled"}
+    assert rules.task_privilege(task_info(task=disabled, script=USERS_CAN_WRITE)) == []
+    user_owned = [{"sid": STANDARD_USER, "name": "HOST\\kid", "owner": True}]
+    assert rules.task_privilege(task_info(script=user_owned))
+    assert rules.task_privilege(task_info(script=user_owned, admins=None)) == []
+    assert rules.task_privilege(task_info(script=USERS_CAN_WRITE, admins=None))
+    admin_owned = [{"sid": ADMINS[1]["sid"], "name": "HOST\\gabriel", "owner": True}]
+    assert rules.task_privilege(task_info(script=admin_owned)) == []
+
+
+def test_missing_acl_data_has_no_finding():
+    assert rules.task_privilege(SystemInfo(tasks=[SYNC], admins=ADMINS)) == []
+    assert rules.task_privilege(SystemInfo()) == []
+
+
+HIGHEST = {**SYNC, "user_id": "HOST\\gabriel", "run_level": 1}
+
+
+@pytest.mark.parametrize(
+    "task, expected",
+    [
+        (HIGHEST, [r"task-highest:\sync"]),
+        ({**HIGHEST, "name": "\\Microsoft\\Windows\\X"}, []),
+        ({**HIGHEST, "run_level": 0}, []),
+        ({**HIGHEST, "user_id": "SYSTEM"}, []),
+        ({**HIGHEST, "state": "Disabled"}, []),
+        (
+            {
+                **HIGHEST,
+                "execute": r"C:\Program Files\win-sentinel\win-sentinel.exe",
+                "arguments": "",
+            },
+            [],
+        ),
+        ({**HIGHEST, "execute": "cmd.exe", "arguments": "/c dir"}, []),
+    ],
+)
+def test_task_runlevel(task, expected, monkeypatch):
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    found = rules.task_runlevel(SystemInfo(tasks=[task]))
+    assert [f.key for f in found] == expected
+    assert all(f.severity == "warning" for f in found)

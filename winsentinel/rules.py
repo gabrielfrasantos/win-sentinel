@@ -31,6 +31,7 @@ from winsentinel.security import (
     SystemInfo,
     is_external,
     is_tailscale,
+    task_targets,
 )
 
 BUSY_CPU = 30.0
@@ -801,6 +802,168 @@ def tailnet_peers(scan: SecurityScan) -> list[Finding]:
     ]
 
 
+SYSTEM_ACCOUNTS = {"system", "nt authority\\system", "localsystem", "s-1-5-18"}
+SERVICE_ACCOUNTS = {
+    "local service",
+    "localservice",
+    "nt authority\\local service",
+    "nt authority\\localservice",
+    "s-1-5-19",
+    "network service",
+    "networkservice",
+    "nt authority\\network service",
+    "nt authority\\networkservice",
+    "s-1-5-20",
+}
+ADMIN_GROUPS = {"s-1-5-32-544", "administrators", "builtin\\administrators"}
+TRUSTED_WRITERS = {
+    "S-1-5-18",  # SYSTEM
+    "S-1-5-32-544",  # Administrators
+    "S-1-3-0",  # CREATOR OWNER
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",  # TrustedInstaller
+}
+NON_ADMIN_GROUPS = {
+    "S-1-1-0",  # Everyone
+    "S-1-5-11",  # Authenticated Users
+    "S-1-5-32-545",  # Users
+    "S-1-5-32-546",  # Guests
+    "S-1-5-4",  # INTERACTIVE
+    "S-1-5-7",  # ANONYMOUS LOGON
+}
+RUNLEVEL_HIGHEST = 1
+_PROGRAM_FILES = re.compile(r"^[a-z]:\\program files( \(x86\))?\\", re.I)
+
+
+def _matches_admin(principal: str, admins: list[dict[str, str]] | None) -> bool:
+    p = principal.strip().lower()
+    if not p or admins is None:
+        return False
+    for m in admins:
+        name, sid = m.get("name", "").lower(), m.get("sid", "").lower()
+        if p in (name, sid) or (name and "\\" not in p and name.rsplit("\\", 1)[-1] == p):
+            return True
+    return False
+
+
+def task_elevated(task: dict[str, object], admins: list[dict[str, str]] | None) -> str:
+    """Why a task runs elevated (as SYSTEM, as an administrator, with highest privileges),
+    or '' when it doesn't (or that can't be told)."""
+    user = str(task.get("user_id") or "").strip().lower()
+    group = str(task.get("group_id") or "").strip().lower()
+    if user in SYSTEM_ACCOUNTS:
+        return "runs as SYSTEM"
+    if task.get("run_level") == RUNLEVEL_HIGHEST:
+        return "runs with highest privileges"
+    if group in ADMIN_GROUPS or _matches_admin(user, admins):
+        return "runs as an administrator"
+    return ""
+
+
+def non_admin_writer(entry: dict[str, object], admins: list[dict[str, str]] | None) -> bool:
+    """A principal that isn't an administrator: Everyone, Users, Authenticated Users and
+    the like, or a user account outside Administrators (only when the members are known)."""
+    sid = str(entry.get("sid") or "").upper()
+    if sid in TRUSTED_WRITERS:
+        return False
+    if sid in NON_ADMIN_GROUPS:
+        return True
+    if admins is None or not sid.startswith("S-1-5-21-"):
+        return False
+    return sid not in {m.get("sid", "").upper() for m in admins}
+
+
+def task_privilege(info: SystemInfo) -> list[Finding]:
+    """An elevated task whose program, script or their folder a non-admin can change:
+    anyone who can change it runs code with the task's rights."""
+    out = []
+    for t in info.tasks:
+        if str(t.get("state")) == "Disabled":
+            continue
+        why = task_elevated(t, info.admins)
+        if not why:
+            continue
+        name = str(t.get("name") or "")
+        for target in task_targets(t):
+            for path, verb in ((target, "change"), (ntpath.dirname(target), "add files to")):
+                writers = [
+                    e
+                    for e in info.task_acls.get(path.lower(), [])
+                    if non_admin_writer(e, info.admins)
+                ]
+                if not writers:
+                    continue
+                who = sorted({str(e.get("name") or e.get("sid")) for e in writers})
+                out.append(
+                    Finding(
+                        CRITICAL,
+                        "Scheduled task",
+                        f"Elevated task runs a file non-admins can {verb}: {name}",
+                        f"the task {why}; {', '.join(who[:4])} can {verb} {path}. Anyone "
+                        "using that account gets the task's rights: remove their write access",
+                        f"task-writable:{name.lower()}:{path.lower()}",
+                        path=target,
+                    )
+                )
+    return out
+
+
+def _system_owned(path: str) -> bool:
+    return in_windows_dir(path) or bool(_PROGRAM_FILES.match(path))
+
+
+def task_runlevel(info: SystemInfo) -> list[Finding]:
+    """Your own tasks (outside \\Microsoft\\) that run your scripts with highest privileges."""
+    out = []
+    for t in info.tasks:
+        name = str(t.get("name") or "")
+        user = str(t.get("user_id") or "").strip().lower()
+        if (
+            str(t.get("state")) == "Disabled"
+            or name.lower().startswith("\\microsoft\\")
+            or t.get("run_level") != RUNLEVEL_HIGHEST
+            or user in SYSTEM_ACCOUNTS | SERVICE_ACCOUNTS
+        ):
+            continue
+        mine = [p for p in task_targets(t) if not _system_owned(p)]
+        if not mine:
+            continue
+        out.append(
+            Finding(
+                WARNING,
+                "Scheduled task",
+                f"Task runs your script with highest privileges: {name}",
+                f"{_short(', '.join(mine), 200)}; if it doesn't need administrator, untick "
+                "'Run with highest privileges' so a bug or a bad dependency can't take over the PC",
+                f"task-highest:{name.lower()}",
+                path=mine[-1],
+            )
+        )
+    return out
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
+def plaintext_secrets(info: SystemInfo) -> list[Finding]:
+    """Likely secrets in the folders the user asked to scan: file, kind and lines only."""
+    out = []
+    for hit in info.secrets:
+        lines = ", ".join(str(n) for n in hit.lines[:10]) + (" ..." if len(hit.lines) > 10 else "")
+        out.append(
+            Finding(
+                WARNING,
+                "Secrets",
+                f"Possible plaintext secret ({hit.kind}): {ntpath.basename(hit.path)}",
+                f"{hit.path}, line(s) {lines}; anything that can read this file can use it. "
+                "Keep it in Windows Credential Manager or a file only your account can read",
+                f"secret:{hit.path.lower()}:{_slug(hit.kind)}",
+                path=hit.path,
+            )
+        )
+    return out
+
+
 def _antivirus_on(state: int) -> bool:
     return bool(state & 0x1000)
 
@@ -985,6 +1148,9 @@ def evaluate(scan: SecurityScan, own_pid: int = 0) -> list[Finding]:
         *lockout(scan.info),
         *tailscale(scan.info),
         *tailnet_peers(scan),
+        *task_privilege(scan.info),
+        *task_runlevel(scan.info),
+        *plaintext_secrets(scan.info),
         *defender(scan.info),
         *firewall(scan.info),
         *hosts_file(scan.info),

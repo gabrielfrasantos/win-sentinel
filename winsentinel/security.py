@@ -29,8 +29,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from winsentinel import capture, settings, tailscale, winapi, wmi
-from winsentinel.report import ALERT, NOTICE, OK, Context, Report, table
+from winsentinel import capture, secrets, settings, tailscale, winapi, wmi
+from winsentinel.report import ALERT, NOTICE, OK, Cancelled, Context, Report, table
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +157,9 @@ class SystemInfo:
     lockout: dict[str, Any] | None = None
     tailscale: dict[str, Any] | None = None
     tailnet_lock: bool | None = None
+    admins: list[dict[str, str]] | None = None
+    task_acls: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    secrets: list[secrets.SecretHit] = field(default_factory=list)
 
     def names_for(self, ip: str) -> tuple[str, ...]:
         names = {
@@ -276,7 +279,9 @@ def _tasks() -> list[dict[str, Any]]:
         for task in folder.GetTasks(TASK_ENUM_HIDDEN):
             try:
                 enabled = bool(task.Enabled)
-                for action in task.Definition.Actions:
+                definition = task.Definition
+                principal = definition.Principal
+                for action in definition.Actions:
                     if int(action.Type) == TASK_ACTION_EXEC:
                         out.append(
                             {
@@ -284,12 +289,234 @@ def _tasks() -> list[dict[str, Any]]:
                                 "state": "Ready" if enabled else "Disabled",
                                 "execute": str(action.Path or ""),
                                 "arguments": str(action.Arguments or ""),
+                                "workdir": str(action.WorkingDirectory or ""),
+                                "user_id": str(principal.UserId or ""),
+                                "group_id": str(principal.GroupId or ""),
+                                "logon_type": int(principal.LogonType or 0),
+                                "run_level": int(principal.RunLevel or 0),
                             }
                         )
             except Exception as e:
                 logger.debug("Task %s unreadable: %s", getattr(task, "Path", "?"), e)
         folders.extend(folder.GetFolders(0))
     return out
+
+
+ADMINISTRATORS_SID = "S-1-5-32-544"
+
+
+def _admins() -> list[dict[str, str]]:
+    """Members of the local Administrators group (name and SID), by its well-known SID
+    so a translated group name doesn't matter."""
+    import win32net
+    import win32security
+
+    group = win32security.LookupAccountSid(
+        None, win32security.ConvertStringSidToSid(ADMINISTRATORS_SID)
+    )[0]
+    members: list[dict[str, str]] = []
+    resume = 0
+    while True:
+        rows, _, resume = win32net.NetLocalGroupGetMembers(None, group, 2, resume)
+        for m in rows:
+            members.append(
+                {
+                    "name": str(m.get("domainandname") or ""),
+                    "sid": win32security.ConvertSidToStringSid(m["sid"]),
+                }
+            )
+        if not resume:
+            return members
+
+
+FILE_WRITE_DATA = 0x2  # also FILE_ADD_FILE on a folder
+FILE_APPEND_DATA = 0x4  # also FILE_ADD_SUBDIRECTORY
+FILE_WRITE_EA = 0x10
+FILE_DELETE_CHILD = 0x40
+DELETE = 0x10000
+WRITE_DAC = 0x40000
+WRITE_OWNER = 0x80000
+GENERIC_ALL = 0x10000000
+GENERIC_WRITE = 0x40000000
+WRITE_MASK = (
+    FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_DELETE_CHILD
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | GENERIC_ALL
+    | GENERIC_WRITE
+)
+ACCESS_ALLOWED_ACE_TYPE = 0
+INHERIT_ONLY_ACE = 0x8
+
+
+def _sid_name(sid: Any) -> str:
+    import win32security
+
+    try:
+        name, domain, _ = win32security.LookupAccountSid(None, sid)
+    except Exception:
+        return str(win32security.ConvertSidToStringSid(sid))
+    return f"{domain}\\{name}" if domain else str(name)
+
+
+def write_access(path: str) -> list[dict[str, Any]]:
+    """Who can change ``path``: every allow ACE with a write, delete or permission-change
+    right, plus the owner (who can always rewrite the permissions)."""
+    import win32security
+
+    sd = win32security.GetNamedSecurityInfo(
+        path,
+        win32security.SE_FILE_OBJECT,
+        win32security.DACL_SECURITY_INFORMATION | win32security.OWNER_SECURITY_INFORMATION,
+    )
+    owner = sd.GetSecurityDescriptorOwner()
+    out: list[dict[str, Any]] = [
+        {
+            "sid": win32security.ConvertSidToStringSid(owner),
+            "name": _sid_name(owner),
+            "owner": True,
+        }
+    ]
+    dacl = sd.GetSecurityDescriptorDacl()
+    if dacl is None:
+        return [*out, {"sid": "S-1-1-0", "name": "Everyone (no DACL)", "mask": GENERIC_ALL}]
+    for i in range(dacl.GetAceCount()):
+        (ace_type, flags), mask, sid = dacl.GetAce(i)[:3]
+        if ace_type != ACCESS_ALLOWED_ACE_TYPE or flags & INHERIT_ONLY_ACE:
+            continue
+        if int(mask) & WRITE_MASK:
+            out.append(
+                {
+                    "sid": win32security.ConvertSidToStringSid(sid),
+                    "name": _sid_name(sid),
+                    "mask": int(mask) & 0xFFFFFFFF,
+                }
+            )
+    return out
+
+
+_INTERPRETERS = {
+    "python": "python",
+    "pythonw": "python",
+    "py": "python",
+    "pyw": "python",
+    "powershell": "powershell",
+    "pwsh": "powershell",
+    "cmd": "cmd",
+    "wscript": "wscript",
+    "cscript": "wscript",
+}
+_PYTHON_VALUE_OPTIONS = {"-W", "-X", "-Q"}
+
+
+def split_args(text: str) -> list[str]:
+    """Windows-style argument split: spaces separate, double quotes group."""
+    args: list[str] = []
+    current: list[str] = []
+    quoted = in_token = False
+    for ch in text:
+        if ch == '"':
+            quoted = not quoted
+            in_token = True
+        elif ch in " \t" and not quoted:
+            if in_token:
+                args.append("".join(current))
+                current, in_token = [], False
+        else:
+            current.append(ch)
+            in_token = True
+    if in_token:
+        args.append("".join(current))
+    return args
+
+
+def _script_of(kind: str, args: list[str]) -> str:
+    if kind == "python":
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a[:2] in ("-m", "-c"):
+                return ""
+            if a in _PYTHON_VALUE_OPTIONS:
+                i += 2
+                continue
+            if a.startswith("-") and a != "-":
+                i += 1
+                continue
+            return a
+        return ""
+    if kind == "powershell":
+        for i, a in enumerate(args):
+            if a.lower() in ("-file", "-f") and i + 1 < len(args):
+                return args[i + 1]
+            if a.lower() in ("-command", "-c"):
+                m = re.search(r"[A-Za-z]:\\[^\"'&;|]+?\.ps1", " ".join(args[i + 1 :]))
+                return m.group(0) if m else ""
+            if not a.startswith("-") and a.lower().endswith(".ps1"):
+                return a
+        return ""
+    if kind == "wscript":
+        return next((a for a in args if not a.startswith("//")), "")
+    return ""
+
+
+def task_targets(task: dict[str, Any]) -> list[str]:
+    """Files a scheduled task runs: the program, plus the script it hands to python,
+    powershell, pwsh, cmd /c, wscript or cscript (relative to the working folder)."""
+    execute = _expand_env(str(task.get("execute") or "")).strip()
+    if not execute:
+        return []
+    program = command_path(f'"{execute}"' if " " in execute and '"' not in execute else execute)
+    targets = [program]
+    args = split_args(_expand_env(str(task.get("arguments") or "")))
+    workdir = _expand_env(str(task.get("workdir") or ""))
+    for _ in range(2):
+        stem = ntpath.splitext(ntpath.basename(program))[0].lower()
+        kind = _INTERPRETERS.get(stem)
+        if kind is None:
+            break
+        if kind == "cmd":
+            switch = next((i for i, a in enumerate(args) if a.lower() in ("/c", "/k")), None)
+            if switch is None or switch + 1 >= len(args):
+                break
+            inner = args[switch + 1 :]
+            program = command_path(f'"{inner[0]}"')
+            if not ntpath.isabs(program) and workdir:
+                program = ntpath.join(workdir, inner[0])
+            targets.append(program)
+            args = inner[1:]
+            continue
+        script = _script_of(kind, args)
+        if script:
+            if not ntpath.isabs(script):
+                if not workdir:
+                    break
+                script = ntpath.join(workdir, script)
+            targets.append(ntpath.normpath(script))
+        break
+    seen: dict[str, str] = {}
+    for t in targets:
+        seen.setdefault(t.lower(), t)
+    return list(seen.values())
+
+
+def task_acls(tasks: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Write access to each file the tasks run and to its folder, by lower-case path."""
+    acls: dict[str, list[dict[str, Any]]] = {}
+    for task in tasks:
+        for target in task_targets(task):
+            for path in (target, ntpath.dirname(target)):
+                key = path.lower()
+                if not path or key in acls or not Path(path).exists():
+                    continue
+                try:
+                    acls[key] = write_access(path)
+                except Exception as e:
+                    logger.debug("Permissions of %s unreadable: %s", path, e)
+    return acls
 
 
 def startup_folders() -> list[Path]:
@@ -593,6 +820,7 @@ COLLECTORS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("lockout", _lockout),
     ("tailscale", _tailscale),
     ("tailnet_lock", _tailnet_lock),
+    ("admins", _admins),
 )
 
 
@@ -635,7 +863,12 @@ def collect_system(ctx: Context) -> tuple[SystemInfo, list[str]]:
         lockout=lockout[0] if lockout else None,
         tailscale=tail[0] if tail else None,
         tailnet_lock=lock[0] if lock else None,
+        admins=data.get("admins"),
     )
+    try:
+        info.task_acls = task_acls(info.tasks)
+    except Exception as e:
+        errors.append(f"task permissions: {wmi.com_message(e)}")
     return info, errors
 
 
@@ -1113,9 +1346,11 @@ def scan(
     *,
     capture_seconds: int | None = None,
     lan_sweep: bool = True,
+    secret_folders: Iterable[str] = (),
 ) -> SecurityScan:
     """Run every check and evaluate the findings. Known network devices are updated in
-    state.json; ``capture_seconds`` adds a packet capture (needs administrator)."""
+    state.json; ``capture_seconds`` adds a packet capture (needs administrator);
+    ``secret_folders`` are searched for plaintext secrets."""
     from winsentinel import rules
 
     result = SecurityScan()
@@ -1138,6 +1373,15 @@ def scan(
         result.errors.extend(errors)
         result.info.registry = read_registry()
         result.info.hosts_redirects, result.info.hosts_blocks = read_hosts_file()
+    folders = [f for f in secret_folders if f]
+    if folders:
+        try:
+            result.info.secrets, errors = secrets.scan_folders(folders, ctx)
+            result.errors.extend(errors)
+        except Cancelled:
+            raise
+        except Exception as e:
+            result.errors.append(f"secret scan failed: {type(e).__name__}")
     ctx.check()
     for p in result.processes:
         p.gpu = result.info.gpu.get(p.pid, 0.0)

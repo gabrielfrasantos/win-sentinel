@@ -143,6 +143,18 @@ These checks assume Remote Desktop should only be reachable over
 | New device in your tailnet | warning | A Tailscale device not seen before; it can reach this PC. Remove it in the Tailscale admin console if you don't know it. The **first** scan with Tailscale running records every device as known. |
 | Tailnet Lock is off | info | With [Tailnet Lock](https://tailscale.com/kb/1226/tailnet-lock) a new device also needs a signature from one of your trusted devices. |
 
+### Scheduled tasks and plaintext secrets
+
+| Finding | Level | What to do |
+|---|---|---|
+| Elevated task runs a file non-admins can change / add files to | critical | A task that runs as SYSTEM, as an administrator or with highest privileges starts a program or script (including the script given to `python`, `pythonw`, `py`, `powershell`, `pwsh`, `cmd /c`, `wscript` or `cscript`) that Users, Authenticated Users, Everyone or a standard account can change, or whose folder they can add files to (a planted module gets imported). Whoever can write it runs code with the task's rights: remove their write access in the file's or folder's *Properties > Security*, or move the script under Program Files. |
+| Task runs your script with highest privileges | warning | A task outside `\Microsoft\` with *Run with highest privileges* ticked that runs something outside Windows and Program Files. If the script doesn't need administrator, untick it so a bug or a compromised dependency can't take over the PC. Trust it if it does. |
+| Possible plaintext secret (kind): file | warning | In the folders listed under *Security > Secret scan folders…* (none by default): `.env` files, `api_key=`, `token=`, `secret=`, `password=` assignments and keys starting `sk-`, `ghp_`, `github_pat_`, `AKIA` or `xox`. The finding names the file, line numbers and kind of secret, **never the secret**. Keep keys in Windows Credential Manager or a file only your account can read. `.git`, virtual environments and `node_modules` are skipped; files over 1 MB and anything past 5,000 files are not read. |
+
+Your own account counts as an administrator when it is in the Administrators group,
+so a script only you can change is not reported, even though anything running as you
+(unelevated) could change it.
+
 The app runs the Tailscale CLI from `%ProgramFiles%\Tailscale`; a `tailscale.exe`
 found elsewhere on `PATH` is used only if it is signed by Tailscale. Reading the
 Security event log needs administrator, which the app has.
@@ -158,7 +170,7 @@ over plain DNS (not a browser's DNS-over-HTTPS). Captures are saved as `.pcap` i
 
 | File | What |
 |---|---|
-| `settings.json` | everything the GUI saves (schedules, email account without the password, thresholds, trusted findings) |
+| `settings.json` | everything the GUI saves (schedules, email account without the password, thresholds, trusted findings, secret scan folders) |
 | `state.json` | last runs, known network devices, known tailnet devices |
 | `win-sentinel.log` | the log (rotated, 3 × 2 MB) |
 | `reports/` | one text report per run (180 days) |
