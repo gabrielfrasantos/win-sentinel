@@ -156,3 +156,188 @@ def test_collectors_failures_become_errors(monkeypatch):
     assert errors == ["defender: namespace missing"]
     assert info.firewall == [{"name": "Public", "enabled": False}]
     assert info.defender is None
+
+
+# --- Remote Desktop and Tailscale collectors ----------------------------------------
+
+
+def test_rdp_firewall_collector_joins_address_filters(monkeypatch):
+    queries = []
+
+    def query(wql, namespace):
+        queries.append(wql)
+        if "MSFT_NetFirewallRule" in wql:
+            return [
+                {
+                    "InstanceID": "RemoteDesktop-UserMode-In-TCP",
+                    "Name": "RemoteDesktop-UserMode-In-TCP",
+                    "DisplayName": "Remote Desktop - User Mode (TCP-In)",
+                    "Enabled": 1,
+                    "Direction": 1,
+                    "Action": 2,
+                },
+                {"InstanceID": "x'y", "Name": "x'y", "Enabled": 2, "Direction": 1, "Action": 2},
+            ]
+        if "RemoteDesktop" in wql:
+            return [{"RemoteAddress": ["100.64.0.0/255.192.0.0"]}]
+        return [{"RemoteAddress": "Any"}]
+
+    monkeypatch.setattr(security.wmi, "query", query)
+    rules_ = security._rdp_firewall()
+    assert "RuleGroup = '@FirewallAPI.dll,-28752'" in queries[0]
+    assert "InstanceID = 'x\\'y'" in queries[2]
+    assert rules_[0] == {
+        "name": "RemoteDesktop-UserMode-In-TCP",
+        "display": "Remote Desktop - User Mode (TCP-In)",
+        "enabled": True,
+        "inbound": True,
+        "allow": True,
+        "remote": ["100.64.0.0/255.192.0.0"],
+    }
+    assert rules_[1]["remote"] == ["Any"] and not rules_[1]["enabled"]
+
+
+class FakeNat:
+    def __init__(self, mappings):
+        self.StaticPortMappingCollection = mappings
+
+
+class FakeMapping:
+    Protocol, ExternalPort, InternalPort = "tcp", 13389, 3389
+    InternalClient, Enabled, Description = "192.168.1.10", True, "rdp"
+
+
+def test_upnp_collector(monkeypatch):
+    monkeypatch.setattr(security.wmi, "dispatch", lambda progid: FakeNat([FakeMapping()]))
+    assert security._upnp() == [
+        {
+            "protocol": "TCP",
+            "external_port": 13389,
+            "internal_port": 3389,
+            "client": "192.168.1.10",
+            "enabled": True,
+            "description": "rdp",
+        }
+    ]
+
+
+def test_upnp_off_is_no_data(monkeypatch):
+    monkeypatch.setattr(security.wmi, "dispatch", lambda progid: FakeNat(None))
+    assert security._upnp() == []
+
+
+LOGON_XML = """<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+<System><EventID>4624</EventID><TimeCreated SystemTime="2026-12-20T09:15:02.1234567Z"/></System>
+<EventData>
+<Data Name="TargetUserName">gabriel</Data><Data Name="TargetDomainName">HOST</Data>
+<Data Name="LogonType">10</Data><Data Name="IpAddress">100.101.1.2</Data>
+<Data Name="WorkstationName">LAPTOP</Data><Data Name="TargetLogonId">0x1234</Data>
+</EventData></Event>"""
+
+
+def test_parse_logon_event():
+    assert security.parse_logon_event(LOGON_XML) == {
+        "id": 4624,
+        "time": "2026-12-20T09:15:02",
+        "account": "gabriel",
+        "domain": "HOST",
+        "type": 10,
+        "ip": "100.101.1.2",
+        "workstation": "LAPTOP",
+    }
+
+
+def test_logons_collector_reads_both_queries(monkeypatch):
+    import sys
+    import types
+
+    pages = {
+        security.LOGON_QUERIES[0]: [["e1", "e2"], []],
+        security.LOGON_QUERIES[1]: [["e3"], []],
+    }
+    fake = types.SimpleNamespace(
+        EvtQueryChannelPath=1,
+        EvtQueryReverseDirection=0x200,
+        EvtRenderEventXml=1,
+        EvtQuery=lambda channel, flags, xpath: iter(pages[xpath]),
+        EvtNext=lambda handle, count: next(handle),
+        EvtRender=lambda event, flags: LOGON_XML.replace("gabriel", event),
+    )
+    monkeypatch.setitem(sys.modules, "win32evtlog", fake)
+    assert [e["account"] for e in security._logons()] == ["e1", "e2", "e3"]
+
+
+def test_lockout_collector(monkeypatch):
+    import sys
+    import types
+
+    fake = types.SimpleNamespace(
+        NetUserModalsGet=lambda server, level: {"lockout_threshold": 0, "lockout_duration": 600}
+    )
+    monkeypatch.setitem(sys.modules, "win32net", fake)
+    assert security._lockout() == [{"threshold": 0, "duration": 600}]
+
+
+def test_missing_sources_are_no_data(monkeypatch):
+    monkeypatch.setattr(security.tailscale, "find_cli", lambda: None)
+    monkeypatch.setattr(security.wmi, "dispatch", lambda progid: FakeNat(None))
+    monkeypatch.setattr(
+        security,
+        "COLLECTORS",
+        (
+            ("upnp", security._upnp),
+            ("tailscale", security._tailscale),
+            ("tailnet_lock", security._tailnet_lock),
+        ),
+    )
+    info, errors = security.collect_system(Context())
+    assert errors == []
+    assert info.upnp == [] and info.tailnet_lock is None
+    assert info.tailscale == {"installed": False, "backend": "", "peers": []}
+    assert info.rdp_firewall is None and info.lockout is None
+
+
+def ts_info(*peers, backend="Running"):
+    return SystemInfo(
+        tailscale={
+            "installed": True,
+            "backend": backend,
+            "peers": [{"id": p, "name": p.lower(), "ips": ["100.101.1.2"]} for p in peers],
+        }
+    )
+
+
+def test_tailnet_peers_baseline_then_new():
+    now = dt.datetime(2026, 12, 21, 8, 0)
+    peers, known = security.tailnet_peers(ts_info("nLaptop"), None, now)
+    assert [(p.id, p.new) for p in peers] == [("nLaptop", False)]
+    peers, known = security.tailnet_peers(ts_info("nLaptop", "nNew"), known, now)
+    assert [p.id for p in peers if p.new] == ["nNew"]
+    assert set(known) == {"nLaptop", "nNew"}
+    assert security.tailnet_peers(ts_info("nX", backend="NeedsLogin"), known, now) is None
+    assert security.tailnet_peers(SystemInfo(), known, now) is None
+
+
+def test_scan_records_tailnet_peers_when_running(monkeypatch):
+    monkeypatch.setattr(security.winapi, "WINDOWS", True)
+    monkeypatch.setattr(security, "sample_processes", lambda ctx: [])
+    monkeypatch.setattr(security, "network_connections", lambda procs: ([], []))
+    monkeypatch.setattr(security, "read_registry", lambda: {})
+    monkeypatch.setattr(security, "read_hosts_file", lambda: ([], 0))
+    monkeypatch.setattr(security, "services", lambda: [])
+    state = {"info": ts_info("nLaptop", backend="NeedsLogin")}
+    monkeypatch.setattr(security, "collect_system", lambda ctx: (state["info"], []))
+
+    security.scan(Context(), lan_sweep=False)
+    assert "known_tailnet_peers" not in settings.load_state()
+
+    state["info"] = ts_info("nLaptop")
+    first = security.scan(Context(), lan_sweep=False)
+    assert first.peers_baselined and not first.findings
+    assert set(settings.load_state()["known_tailnet_peers"]) == {"nLaptop"}
+    assert "Tailnet devices:" in security.report(first).body
+
+    state["info"] = ts_info("nLaptop", "nNew")
+    second = security.scan(Context(), lan_sweep=False)
+    assert [f.key for f in second.findings] == ["tailnet-peer:nNew"]
+    assert not second.peers_baselined

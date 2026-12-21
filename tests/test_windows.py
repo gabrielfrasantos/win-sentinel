@@ -53,6 +53,30 @@ def test_system_collectors(tmp_path):
     assert isinstance(info.tasks, list) and info.tasks
     assert all(isinstance(e, str) for e in errors)
     assert security.read_registry()["winlogon"]
+    assert isinstance(security.read_registry()["rdp_tcp"], dict)
+
+
+def test_rdp_firewall_rules():
+    found = security._rdp_firewall()
+    assert found, "the Remote Desktop rule group exists on every Windows edition"
+    assert all({"name", "enabled", "inbound", "allow", "remote"} <= set(r) for r in found)
+    assert all(isinstance(r["remote"], list) for r in found)
+
+
+def test_upnp_and_lockout_and_tailscale():
+    assert isinstance(security._upnp(), list)
+    [lockout] = security._lockout()
+    assert lockout["threshold"] >= 0
+    status = security.tailscale.status()
+    assert {"installed", "backend", "peers"} <= set(status)
+    assert security.tailscale.lock_enabled() in (None, True, False)
+
+
+@needs_admin
+def test_logon_events():
+    events = security._logons()
+    assert all(e["id"] in (4624, 4625) for e in events)
+    assert all(e["type"] == 10 for e in events if e["id"] == 4624)
 
 
 def test_recycle_bin_size():

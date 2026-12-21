@@ -18,6 +18,7 @@ winsentinel/
   drivers.py       — Windows Update Agent COM (search / install one by one), device problems (WMI)
   security.py      — collectors (psutil, WMI, Task Scheduler COM, winreg, hosts) -> SecurityScan
   rules.py         — pure functions: SecurityScan -> findings (critical / warning / info)
+  tailscale.py     — Tailscale CLI (status / lock status --json): locate safely, parse
   indicators.py    — miner names, pool domains, ports, remote-access tools, suspicious commands
   capture.py       — raw-socket packet capture (SIO_RCVALL), DNS question parsing, .pcap writer
   temperature.py   — WMI sensors (LibreHardwareMonitor > OpenHardwareMonitor > ACPI), CSV, alerts
@@ -42,7 +43,7 @@ scripts/generate_icon.py — assets/icon.ico + icon.png from desktop.render_icon
 
 ## Windows APIs: Python only
 
-- No PowerShell, batch or VBScript anywhere in the app. Use psutil, pywin32 (`wmi.query()`, `wmi.dispatch()`), ctypes, winreg or the stdlib. Native programs only where no API exists (`dism.exe`, `MpCmdRun.exe`).
+- No PowerShell, batch or VBScript anywhere in the app. Use psutil, pywin32 (`wmi.query()`, `wmi.dispatch()`), ctypes, winreg or the stdlib. Native programs only where no API exists (`dism.exe`, `MpCmdRun.exe`, `tailscale.exe`), always by absolute path: never a bare name resolved through `PATH` in this elevated process (`tailscale.exe` from `PATH` only with a Tailscale signature).
 - COM is per thread: `wmi.ensure_com()` (called by `query()`/`dispatch()`). Never pass COM objects between threads; convert to dataclasses / dicts in the thread that made them.
 - Late-bound COM only (`win32com.client.dynamic`): the frozen app can't generate makepy wrappers.
 - Windows paths in pure code: `ntpath`, not `pathlib` (tests run on Linux too).
@@ -62,6 +63,7 @@ scripts/generate_icon.py — assets/icon.ico + icon.png from desktop.render_icon
 - Every finding has a stable `key` (no PIDs) so users can trust (ignore) it; `evaluate()` keeps one finding per key, the most severe.
 - Severity: critical = very likely malicious; warning = needs a look; info = worth knowing. Report severity: alert if any critical, notice if any warning.
 - Heuristics must stay cheap to override: anything that can be legitimate is a warning, not critical.
+- A missing source (Tailscale not installed, UPnP off) is "no data": an empty result, not an error and not a finding. Use `security.is_tailscale()` for Tailscale addresses; never repeat the ranges.
 
 ## Updates and installer
 
@@ -73,7 +75,7 @@ scripts/generate_icon.py — assets/icon.ico + icon.png from desktop.render_icon
 
 - `settings.json` keys are validated one by one (`_VALID`); add a validator with every new key. `save_settings()` updates only the keys it is given.
 - The email password lives only in Windows Credential Manager. Never log it or write it to a file.
-- `state.json` holds `last_run`, `schedule_since`, `known_devices`.
+- `state.json` holds `last_run`, `schedule_since`, `known_devices`, `known_tailnet_peers`.
 
 ## Python and platform
 

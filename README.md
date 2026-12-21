@@ -15,7 +15,8 @@ A Windows tray app that keeps a PC tidy and keeps an eye on it:
   pools, unsigned programs burning CPU/GPU), spyware and remote access (remote-access
   tools, inbound sessions, programs online from temp folders, fake system programs,
   encoded scripts at startup, proxy and hosts-file hijacks, Defender exclusions and
-  detections, firewall off) and **new devices on your network**. An optional packet
+  detections, firewall off), **new devices on your network**, and Remote Desktop
+  exposure for PCs reached over **Tailscale** (see below). An optional packet
   capture records which hosts the PC talks to and which names it looks up.
 - **CPU temperature**: watches the sensors, logs them to a daily CSV (so the readings
   before a crash survive it) and alerts when the CPU gets too hot.
@@ -121,6 +122,31 @@ The **first** scan records every device on the network as known; later scans rep
 devices they haven't seen before. Phones and laptops often use a randomized MAC per
 network, which the finding points out.
 
+### Remote Desktop and Tailscale
+
+These checks assume Remote Desktop should only be reachable over
+[Tailscale](https://tailscale.com) (addresses in `100.64.0.0/10` and
+`fd7a:115c:a1e0::/48`). On a PC without Remote Desktop or Tailscale they report nothing.
+
+| Finding | Level | What to do |
+|---|---|---|
+| Remote Desktop accepts sessions without Network Level Authentication | warning | Settings > System > Remote Desktop > Advanced: *Require devices to use Network Level Authentication*. Without it anyone who reaches the port gets a sign-in screen first. |
+| Remote Desktop firewall rule allows more than Tailscale | warning | An enabled inbound rule of the *Remote Desktop* group allows remote addresses outside `100.64.0.0/10` (for example *Any* or *Local subnet*). Set the rule's *Scope > Remote IP address* to `100.64.0.0/10`. |
+| Someone is connected by Remote Desktop from a Tailscale address | warning | A live session from your tailnet. Trust it if it's you. |
+| RDP is reachable outside Tailscale | critical | A live session from a public address, or from any non-Tailscale address on a PC that has Tailscale installed. Someone reached Remote Desktop without going through Tailscale: end the session and fix the firewall scope. (On a PC without Tailscale, a session from the local network stays a warning.) |
+| The router forwards internet traffic to Remote Desktop / a port on this PC | critical | A UPnP port mapping on the router points at Remote Desktop or at a port this PC listens on, so it is open to the internet. Remove the mapping and turn UPnP off in the router. |
+| The router forwards other ports to this PC | info | The remaining UPnP mappings to this PC (games, torrent clients). |
+| N failed sign-ins from an address in the last 24 h | warning | 10 or more failed logons (Security log event 4625) from one address: someone may be guessing passwords. |
+| Remote Desktop sign-ins in the last 24 h | info | Successful Remote Desktop logons (event 4624, type 10) by account and address. Comes back whenever a new account/address pair appears. |
+| Accounts never lock after wrong passwords | warning | Remote Desktop is on and the account lockout threshold is 0. Set one (for example 10) in *Local Security Policy > Account Lockout Policy*. |
+| Remote Desktop is on but Tailscale is not installed / not connected | warning | Tailscale is missing, its service is stopped, or it is signed out (`BackendState` isn't `Running`). |
+| New device in your tailnet | warning | A Tailscale device not seen before; it can reach this PC. Remove it in the Tailscale admin console if you don't know it. The **first** scan with Tailscale running records every device as known. |
+| Tailnet Lock is off | info | With [Tailnet Lock](https://tailscale.com/kb/1226/tailnet-lock) a new device also needs a signature from one of your trusted devices. |
+
+The app runs the Tailscale CLI from `%ProgramFiles%\Tailscale`; a `tailscale.exe`
+found elsewhere on `PATH` is used only if it is signed by Tailscale. Reading the
+Security event log needs administrator, which the app has.
+
 The **packet capture** (Security tab, on by default for 120 s) needs administrator. It
 uses a raw socket, so it sees IPv4 traffic only, and DNS lookups only when they go
 over plain DNS (not a browser's DNS-over-HTTPS). Captures are saved as `.pcap` in
@@ -133,7 +159,7 @@ over plain DNS (not a browser's DNS-over-HTTPS). Captures are saved as `.pcap` i
 | File | What |
 |---|---|
 | `settings.json` | everything the GUI saves (schedules, email account without the password, thresholds, trusted findings) |
-| `state.json` | last runs, known network devices |
+| `state.json` | last runs, known network devices, known tailnet devices |
 | `win-sentinel.log` | the log (rotated, 3 × 2 MB) |
 | `reports/` | one text report per run (180 days) |
 | `temperature/` | `temp_YYYYMMDD.csv` (30 days) |

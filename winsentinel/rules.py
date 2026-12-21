@@ -9,12 +9,14 @@ online from a temp folder, Defender exclusions); info = worth knowing.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import ntpath
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 
 from winsentinel import indicators as ind
+from winsentinel import tailscale as ts
 from winsentinel import winapi
 from winsentinel.security import (
     CRITICAL,
@@ -28,6 +30,7 @@ from winsentinel.security import (
     SecurityScan,
     SystemInfo,
     is_external,
+    is_tailscale,
 )
 
 BUSY_CPU = 30.0
@@ -35,6 +38,9 @@ BUSY_GPU = 50.0
 STALE_SIGNATURE_DAYS = 7
 UNTRUSTED = ("unsigned", "invalid")
 IDLE_PROCESSES = {"system idle process", "idle", "system", "registry", "memory compression"}
+RDP_PORT = 3389
+LOGON_FAILURES = 10
+NO_SOURCE = ("", "-", "127.0.0.1", "::1")
 
 _LOCATIONS = (
     (re.compile(r"\\appdata\\local\\temp\\", re.I), "a temp folder"),
@@ -187,6 +193,9 @@ def inbound(scan: SecurityScan, procs: dict[int, Proc]) -> list[Finding]:
         if c.remote_ip in ("::1",) or c.remote_ip.startswith("::ffff:127."):
             continue
         p = procs.get(c.pid)
+        if c.local_port == rdp_port(scan.info):
+            out.append(_rdp_session(scan.info, c, p))
+            continue
         service = ind.REMOTE_ACCESS_PORTS.get(c.local_port)
         if service:
             out.append(
@@ -213,6 +222,55 @@ def inbound(scan: SecurityScan, procs: dict[int, Proc]) -> list[Finding]:
                 )
             )
     return out
+
+
+def rdp_enabled(info: SystemInfo) -> bool:
+    return (info.registry.get("rdp") or {}).get("fDenyTSConnections") == 0
+
+
+def rdp_port(info: SystemInfo) -> int:
+    port = (info.registry.get("rdp_tcp") or {}).get("PortNumber")
+    return port if isinstance(port, int) and 0 < port < 65536 else RDP_PORT
+
+
+def tailscale_installed(info: SystemInfo) -> bool:
+    return bool(info.tailscale and info.tailscale.get("installed"))
+
+
+def _rdp_session(info: SystemInfo, c: Conn, p: Proc | None) -> Finding:
+    """A Remote Desktop session: expected over Tailscale; from anywhere else it is critical
+    when it came from the internet or this PC uses Tailscale (so RDP should only be there)."""
+    key = f"session:{c.local_port}:{c.remote_ip}"
+    where = f"{_label(p, c)} on port {c.local_port}"
+    if is_tailscale(c.remote_ip):
+        return Finding(
+            WARNING,
+            "Remote access",
+            f"Someone is connected to this PC by Remote Desktop from {c.remote_ip} (Tailscale)",
+            where,
+            key,
+            c.pid,
+            p.exe if p else "",
+        )
+    if c.external or tailscale_installed(info):
+        return Finding(
+            CRITICAL,
+            "Remote access",
+            f"RDP is reachable outside Tailscale: session from {c.remote_ip}",
+            f"{where}; limit the Remote Desktop firewall rules to 100.64.0.0/10",
+            key,
+            c.pid,
+            p.exe if p else "",
+        )
+    return Finding(
+        WARNING,
+        "Remote access",
+        f"Someone is connected to this PC by Remote Desktop from {c.remote_ip}",
+        where,
+        key,
+        c.pid,
+        p.exe if p else "",
+    )
 
 
 def remote_tools(procs: Iterable[Proc]) -> list[Finding]:
@@ -526,6 +584,223 @@ def registry(info: SystemInfo) -> list[Finding]:
     return out
 
 
+def rdp(info: SystemInfo) -> list[Finding]:
+    """Remote Desktop settings: NLA (sign in before a session starts)."""
+    if not rdp_enabled(info):
+        return []
+    if (info.registry.get("rdp_tcp") or {}).get("UserAuthentication") != 0:
+        return []
+    return [
+        Finding(
+            WARNING,
+            "Remote access",
+            "Remote Desktop accepts sessions without Network Level Authentication",
+            "anyone who reaches the port gets a Windows sign-in screen before proving who "
+            "they are; turn on 'Require devices to use Network Level Authentication'",
+            "rdp-nla-off",
+        )
+    ]
+
+
+def _scope_entry_tailscale(entry: str) -> bool:
+    start, sep, end = entry.partition("-")
+    try:
+        if sep:
+            return is_tailscale(start.strip()) and is_tailscale(end.strip())
+        net = ipaddress.ip_network(entry.strip(), strict=False)
+    except ValueError:
+        return False
+    return is_tailscale(str(net.network_address)) and is_tailscale(str(net.broadcast_address))
+
+
+def scope_is_tailscale(remote: Iterable[str]) -> bool:
+    """True when every remote address of a firewall rule is inside the Tailscale ranges
+    (``Any``, ``LocalSubnet`` and the like are not)."""
+    entries = [str(e) for e in remote if str(e).strip()]
+    return bool(entries) and all(_scope_entry_tailscale(e) for e in entries)
+
+
+def rdp_firewall(info: SystemInfo) -> list[Finding]:
+    out = []
+    for r in info.rdp_firewall or []:
+        if not (r.get("enabled") and r.get("inbound") and r.get("allow")):
+            continue
+        remote = [str(x) for x in r.get("remote") or []]
+        if scope_is_tailscale(remote):
+            continue
+        name = str(r.get("name") or "")
+        out.append(
+            Finding(
+                WARNING,
+                "Remote access",
+                f"Remote Desktop firewall rule allows more than Tailscale: "
+                f"{r.get('display') or name}",
+                f"remote addresses: {', '.join(remote) or 'Any'}; set the rule's scope to "
+                "100.64.0.0/10 so only your tailnet can reach Remote Desktop",
+                f"rdp-firewall-scope:{name.lower()}",
+            )
+        )
+    return out
+
+
+def upnp(scan: SecurityScan) -> list[Finding]:
+    """Router port forwards (UPnP) to this PC: to Remote Desktop or a listening port is
+    critical (the port is open to the internet), the rest are listed."""
+    own = {a.lower() for a in scan.info.addresses}
+    if not own:
+        return []
+    reachable = {a for a in own if not ipaddress.ip_address(a.split("%")[0]).is_loopback}
+    listening = {lst.port for lst in scan.listeners if lst.exposed or lst.ip.lower() in reachable}
+    port = rdp_port(scan.info)
+    out = []
+    others = []
+    for m in scan.info.upnp:
+        if not m.get("enabled") or str(m.get("client") or "").lower() not in own:
+            continue
+        proto = str(m.get("protocol") or "").upper()
+        ext, internal = int(m.get("external_port") or 0), int(m.get("internal_port") or 0)
+        mapping = f"{proto} {ext} -> {m.get('client')}:{internal}"
+        exposed = internal in (port, RDP_PORT) or ext in (port, RDP_PORT)
+        if exposed or (proto == "TCP" and internal in listening):
+            what = "Remote Desktop" if exposed else f"port {internal}"
+            out.append(
+                Finding(
+                    CRITICAL,
+                    "Network",
+                    f"The router forwards internet traffic to {what} on this PC",
+                    f"UPnP mapping {mapping} ({m.get('description') or 'no description'}); "
+                    "remove it in the router and turn UPnP off",
+                    f"upnp:{proto.lower()}:{ext}:{internal}",
+                )
+            )
+        else:
+            others.append(mapping)
+    if others:
+        out.append(
+            Finding(
+                INFO,
+                "Network",
+                f"The router forwards {len(others)} other port(s) to this PC (UPnP)",
+                "; ".join(others[:8]),
+                f"upnp-mappings:{_digest(others)}",
+            )
+        )
+    return out
+
+
+def logons(info: SystemInfo) -> list[Finding]:
+    """Failed sign-ins per source address and a summary of Remote Desktop sign-ins."""
+    out = []
+    failures: dict[str, list[dict[str, object]]] = defaultdict(list)
+    sessions: Counter[str] = Counter()
+    for e in info.logons:
+        ip = str(e.get("ip") or "").strip()
+        if e.get("id") == 4625 and ip not in NO_SOURCE:
+            failures[ip].append(e)
+        elif e.get("id") == 4624 and e.get("type") == 10:
+            account = (
+                f"{e.get('domain')}\\{e.get('account')}" if e.get("domain") else e.get("account")
+            )
+            sessions[f"{account} from {ip or 'unknown'}"] += 1
+    for ip, events in sorted(failures.items()):
+        if len(events) < LOGON_FAILURES:
+            continue
+        accounts = sorted({str(e.get("account") or "?") for e in events})
+        last = max(str(e.get("time") or "") for e in events)
+        where = "Tailscale" if is_tailscale(ip) else "internet" if is_external(ip) else "local"
+        out.append(
+            Finding(
+                WARNING,
+                "Remote access",
+                f"{len(events)} failed sign-ins from {ip} ({where}) in the last 24 h",
+                f"accounts tried: {', '.join(accounts[:5])}; last at {last}. "
+                "Someone may be guessing passwords",
+                f"logon-failures:{ip}",
+            )
+        )
+    if sessions:
+        summary = "; ".join(f"{who} ({n}x)" for who, n in sorted(sessions.items()))
+        out.append(
+            Finding(
+                INFO,
+                "Remote access",
+                f"{sum(sessions.values())} Remote Desktop sign-in(s) in the last 24 h",
+                _short(summary, 300),
+                f"rdp-logons:{_digest(sessions)}",
+            )
+        )
+    return out
+
+
+def lockout(info: SystemInfo) -> list[Finding]:
+    if info.lockout is None or not rdp_enabled(info):
+        return []
+    if int(info.lockout.get("threshold") or 0) != 0:
+        return []
+    return [
+        Finding(
+            WARNING,
+            "Remote access",
+            "Accounts never lock after wrong passwords",
+            "with Remote Desktop on, passwords can be guessed without limit; set an account "
+            "lockout threshold (for example 10) in Local Security Policy",
+            "lockout-off",
+        )
+    ]
+
+
+def tailscale(info: SystemInfo) -> list[Finding]:
+    t = info.tailscale
+    if t is None:
+        return []
+    out = []
+    backend = str(t.get("backend") or "")
+    if rdp_enabled(info) and (not t.get("installed") or backend != ts.RUNNING):
+        state = "missing" if not t.get("installed") else backend.lower() or "unknown"
+        why = (
+            "Tailscale is not installed"
+            if state == "missing"
+            else f"Tailscale is not connected (state: {backend or 'unknown'})"
+        )
+        out.append(
+            Finding(
+                WARNING,
+                "Remote access",
+                f"Remote Desktop is on but {why[0].lower()}{why[1:]}",
+                "Remote Desktop is meant to be reached over Tailscale only; start Tailscale "
+                "and sign in, or turn Remote Desktop off",
+                f"tailscale-down:{state}",
+            )
+        )
+    if t.get("installed") and backend == ts.RUNNING and info.tailnet_lock is False:
+        out.append(
+            Finding(
+                INFO,
+                "Remote access",
+                "Tailnet Lock is off",
+                "with Tailnet Lock, a new device needs a signature from one of your trusted "
+                "devices, not just the coordination server's approval",
+                "tailnet-lock-off",
+            )
+        )
+    return out
+
+
+def tailnet_peers(scan: SecurityScan) -> list[Finding]:
+    return [
+        Finding(
+            WARNING,
+            "Network devices",
+            f"New device in your tailnet: {p.name or p.dns or p.id}",
+            f"{p.dns or p.name}  {', '.join(p.ips[:2])}  {p.os}; it can reach this PC "
+            "over Tailscale. Remove it in the Tailscale admin console if you don't know it",
+            f"tailnet-peer:{p.id}",
+        )
+        for p in scan.peers
+        if p.new
+    ]
+
+
 def _antivirus_on(state: int) -> bool:
     return bool(state & 0x1000)
 
@@ -703,6 +978,13 @@ def evaluate(scan: SecurityScan, own_pid: int = 0) -> list[Finding]:
         *listeners(scan, procs),
         *autostarts(scan.autostarts),
         *registry(scan.info),
+        *rdp(scan.info),
+        *rdp_firewall(scan.info),
+        *upnp(scan),
+        *logons(scan.info),
+        *lockout(scan.info),
+        *tailscale(scan.info),
+        *tailnet_peers(scan),
         *defender(scan.info),
         *firewall(scan.info),
         *hosts_file(scan.info),
