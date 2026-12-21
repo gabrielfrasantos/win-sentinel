@@ -124,3 +124,42 @@ def test_task_principals_and_permissions(tmp_path):
     mine.write_text("print('hi')")
     assert security.write_access(str(mine))[0]["owner"]
     assert isinstance(security.task_acls(tasks[:20]), dict)
+
+
+def test_trusted_locations():
+    assert (winapi.windows_dir() / "explorer.exe").is_file()
+    assert winapi.explorer().lower().endswith("\\explorer.exe")
+    assert (winapi.known_folder("ProgramFiles") / "Windows Defender").is_dir()
+    assert winapi.known_folder("ProgramData").is_dir()
+    assert winapi.user_profile().is_dir()
+    assert winapi.current_user().split("\\")[-1]
+
+
+def test_embedded_signature_chain():
+    python = getattr(sys, "_base_executable", sys.executable)
+    sig = authenticode.signature(python)
+    assert sig.status == "signed", sig
+    assert sig.subject
+    assert sig.thumbprints and all(len(t) == 64 for t in sig.thumbprints)
+
+
+def test_embedded_signature_of_unsigned_file(tmp_path):
+    fake = tmp_path / "fake.exe"
+    fake.write_bytes(b"MZ" + b"\x00" * 1022)
+    assert authenticode.signature(str(fake)).status != "signed"
+
+
+@needs_admin
+def test_secure_folder(tmp_path):
+    import _winapi
+
+    folder = tmp_path / "updates"
+    winapi.secure_folder(folder)
+    access = security.write_access(str(folder))
+    assert access[0]["owner"] and access[0]["sid"] == "S-1-5-32-544"
+    assert {a["sid"] for a in access[1:]} <= {"S-1-5-18", "S-1-5-32-544"}
+    target = tmp_path / "target"
+    target.mkdir()
+    _winapi.CreateJunction(str(target), str(tmp_path / "junction"))
+    with pytest.raises(OSError, match="link"):
+        winapi.secure_folder(tmp_path / "junction")

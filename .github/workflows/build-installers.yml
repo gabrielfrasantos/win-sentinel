@@ -69,9 +69,37 @@ jobs:
           iscc installer/windows/setup.iss /DAppVersion=$ver
           if ($LASTEXITCODE -ne 0) { throw "iscc failed" }
           $installer = "installer-output\win-sentinel-$ver-windows-setup.exe"
-          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
-          "$hash  win-sentinel-$ver-windows-setup.exe" | Out-File -Encoding ascii "$installer.sha256"
           "INSTALLER=$installer" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      # Authenticode signing (Azure Trusted Signing). Off until the project has a signing
+      # account; see README "Signed updates". Until then the app's "Require a signed
+      # installer" setting (on by default) keeps it from installing updates itself.
+      # Signing must come before the checksum below, which covers the signed file.
+      # Repository secrets: AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
+      # TRUSTED_SIGNING_ENDPOINT, TRUSTED_SIGNING_ACCOUNT, TRUSTED_SIGNING_PROFILE.
+      # Pin the action to a full commit SHA, like the other actions here.
+      # - name: Sign the installer
+      #   uses: azure/trusted-signing-action@<commit-sha> # v0.x
+      #   with:
+      #     azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+      #     azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+      #     azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+      #     endpoint: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+      #     trusted-signing-account-name: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+      #     certificate-profile-name: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+      #     files-folder: installer-output
+      #     files-folder-filter: exe
+      #     file-digest: SHA256
+      #     timestamp-rfc3161: http://timestamp.acs.microsoft.com
+      #     timestamp-digest: SHA256
+
+      - name: Write the installer checksum
+        shell: pwsh
+        run: |
+          $installer = $env:INSTALLER
+          $name = Split-Path $installer -Leaf
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name" | Out-File -Encoding ascii "$installer.sha256"
 
       - name: Install silently and smoke-test the installed app
         shell: pwsh

@@ -133,6 +133,7 @@ DEFAULTS: dict[str, Any] = {
     "email_host": "smtp.gmail.com",
     "email_port": 465,
     "check_updates": True,
+    "require_signed_updates": True,
 }
 
 
@@ -163,6 +164,7 @@ _VALID: dict[str, Callable[[object], bool]] = {
     "email_host": lambda v: isinstance(v, str) and bool(v),
     "email_port": _int_in(1, 65535),
     "check_updates": lambda v: isinstance(v, bool),
+    "require_signed_updates": lambda v: isinstance(v, bool),
 }
 
 
@@ -178,9 +180,10 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    paths.ensure_dir(path.parent)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    with paths.create(tmp) as f:
+        f.write(json.dumps(data, indent=2))
     tmp.replace(path)
 
 

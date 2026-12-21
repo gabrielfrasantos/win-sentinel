@@ -112,6 +112,9 @@ def test_report_counts_and_ignored():
     quiet = security.report(scan, ignored=["miner:x", "remote:anydesk"])
     assert quiet.severity == "ok" and quiet.subject == "Security scan: nothing suspicious"
     assert security.report(scan, ignored=["miner:x"]).severity == "notice"
+    # settings.json is user-writable: a trusted finding is hidden, never silently gone
+    assert "Trusted findings, hidden (2" in quiet.body and "miner:x" in quiet.body
+    assert "Trusted findings" not in report.body
 
 
 def test_full_scan_off_windows(monkeypatch):
@@ -535,3 +538,22 @@ def test_tasks_collector_reads_the_principal(monkeypatch):
             "run_level": 1,
         }
     ]
+
+
+def test_task_variables_come_from_trusted_sources(monkeypatch, tmp_path):
+    monkeypatch.setattr(security.winapi, "WINDOWS", True)
+    monkeypatch.setattr(security.winapi, "windows_dir", lambda: security.Path(r"C:\Windows"))
+    monkeypatch.setattr(security.winapi, "known_folder", lambda name: security.Path(rf"C:\{name}"))
+    monkeypatch.setattr(security.winapi, "user_profile", lambda: security.Path(r"C:\Users\me"))
+    monkeypatch.setenv("ProgramData", r"C:\Users\me\fake")
+    monkeypatch.setenv("APPDATA", r"C:\Users\me\fake")
+    monkeypatch.setenv("WS_OTHER", "other")
+    security.trusted_vars.cache_clear()
+    try:
+        assert security._expand_env(r"%programdata%\x %WS_OTHER% %NOPE%") == (
+            r"C:\ProgramData\x other %NOPE%"
+        )
+        folders = [str(f) for f in security.startup_folders()]
+        assert all("fake" not in f for f in folders) and len(folders) == 2
+    finally:
+        security.trusted_vars.cache_clear()

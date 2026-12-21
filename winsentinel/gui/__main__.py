@@ -88,6 +88,9 @@ def _startup_task(enable: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from winsentinel import winapi
+
+    winapi.scrub_for_app()  # scrub_environment() before Qt loads any plugin
     try:
         from PySide6.QtWidgets import QApplication, QSystemTrayIcon
     except ImportError:
@@ -108,6 +111,8 @@ def main(argv: list[str] | None = None) -> int:
     startup_flags.add_argument("--disable-startup", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
+    if args.smoke_test:
+        paths.set_home(paths.app_home(allow_env=True))
     paths.setup_logging()
     _log_uncaught_exceptions()
     if args.enable_startup or args.disable_startup:

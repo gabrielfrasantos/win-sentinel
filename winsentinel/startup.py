@@ -9,7 +9,6 @@ run-time limit (the default 72 hours would stop it).
 from __future__ import annotations
 
 import logging
-import os
 import sys
 from xml.sax.saxutils import escape
 
@@ -64,9 +63,9 @@ TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
 
 
 def current_user() -> str:
-    domain = os.environ.get("USERDOMAIN", "")
-    user = os.environ.get("USERNAME", "")
-    return f"{domain}\\{user}" if domain else user
+    """The account the logon task is for: this process's own (its token), never
+    %USERNAME%, which the user can point at another account."""
+    return winapi.current_user()
 
 
 def launch_command() -> tuple[str, str]:

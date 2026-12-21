@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import os
 import re
 import threading
 from collections.abc import Callable
@@ -114,6 +115,9 @@ def read_sensors(now: dt.datetime | None = None) -> Sample:
     return Sample(now, ACPI_SOURCE if sensors else "", sensors)
 
 
+CSV_NAME = re.compile(r"temp_\d{8}\.csv")
+
+
 def csv_path(day: dt.date) -> Path:
     return paths.temperature_dir() / f"temp_{day:%Y%m%d}.csv"
 
@@ -121,7 +125,7 @@ def csv_path(day: dt.date) -> Path:
 def log_sample(sample: Sample) -> Path:
     path = csv_path(sample.time.date())
     new = not path.exists()
-    with path.open("a", encoding="utf-8") as f:
+    with paths.create(path, append=True) as f:
         if new:
             f.write(CSV_HEADER + "\n")
         stamp = sample.time.isoformat(timespec="seconds")
@@ -132,12 +136,14 @@ def log_sample(sample: Sample) -> Path:
 
 def prune_logs(now: dt.datetime) -> None:
     cutoff = (now - RETENTION).date()
-    for old in paths.temperature_dir().glob("temp_*.csv"):
+
+    def expired(entry: os.DirEntry[str]) -> bool:
         try:
-            if dt.datetime.strptime(old.stem[5:], "%Y%m%d").date() < cutoff:
-                old.unlink()
-        except (ValueError, OSError):
-            continue
+            return dt.datetime.strptime(entry.name[5:13], "%Y%m%d").date() < cutoff
+        except ValueError:
+            return False
+
+    paths.prune(paths.temperature_dir(), CSV_NAME, expired)
 
 
 def recent_lines(day: dt.date, n: int = 40) -> list[str]:

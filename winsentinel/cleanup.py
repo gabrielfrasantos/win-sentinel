@@ -32,8 +32,8 @@ FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 @dataclass(frozen=True)
 class Target:
-    """One cleanup item. ``paths`` may hold %ENV% variables and ``*`` wildcards;
-    ``patterns`` limits deletion to matching file names."""
+    """One cleanup item. Each of ``paths`` starts with a %VAR% from ``trusted_folders()``
+    and may hold ``*`` wildcards; ``patterns`` limits deletion to matching file names."""
 
     id: str
     label: str
@@ -171,24 +171,56 @@ def selected_targets(ids: Iterable[str] | None) -> list[Target]:
 _ENV_VAR = re.compile(r"%([^%]+)%")
 
 
-def expand(pattern: str) -> list[Path]:
-    """Existing paths for a target pattern: %VAR% expanded (unset = no match), then globbed."""
-    missing = False
+def trusted_folders() -> dict[str, Path]:
+    """The folders a target's %VAR% may name, read from sources a standard user cannot
+    redirect (the profile path in HKLM, the known-folder API, the real Windows folder).
+    The app runs elevated, so %TEMP% or %LOCALAPPDATA% from the user's environment could
+    otherwise point the cleaner at any folder on the disk."""
+    local = winapi.user_profile() / "AppData" / "Local"
+    return {
+        "TEMP": local / "Temp",
+        "LOCALAPPDATA": local,
+        "ProgramData": winapi.known_folder("ProgramData"),
+        "SystemRoot": winapi.windows_dir(),
+    }
 
-    def sub(m: re.Match[str]) -> str:
-        nonlocal missing
-        value = os.environ.get(m.group(1))
-        if not value:
-            missing = True
-            return ""
-        return glob.escape(value)
 
-    expanded = _ENV_VAR.sub(sub, pattern)
-    if missing:
+def _inside(path: Path, base: Path) -> bool:
+    """path lies under base (or is base), with no symlink or junction from base down."""
+    try:
+        rel = path.relative_to(base)
+    except ValueError:
+        return False
+    if ".." in rel.parts:
+        return False
+    current = base
+    for part in ("", *rel.parts):
+        current = current / part if part else current
+        if winapi.is_reparse_point(current):
+            return False
+    return True
+
+
+def expand(pattern: str, folders: dict[str, Path] | None = None) -> list[Path]:
+    """Existing paths for a target pattern: its leading %VAR% replaced from
+    ``trusted_folders()`` (unknown variable = no match), then globbed. Matches that leave
+    that folder or pass through a link are dropped."""
+    m = _ENV_VAR.match(pattern)
+    if not m:
         return []
-    if os.sep != "\\":
-        expanded = expanded.replace("\\", os.sep)
-    return sorted(Path(p) for p in glob.glob(expanded))  # noqa: PTH207
+    known = trusted_folders() if folders is None else folders
+    base = known.get(m.group(1))
+    if base is None:
+        return []
+    rest = pattern[m.end() :].lstrip("\\")
+    expanded = glob.escape(str(base))
+    if rest:
+        expanded = str(Path(expanded, *rest.split("\\")))
+    return sorted(
+        found
+        for found in (Path(p) for p in glob.glob(expanded))  # noqa: PTH207
+        if _inside(found, base)
+    )
 
 
 def _is_link(entry: os.DirEntry[str]) -> bool:

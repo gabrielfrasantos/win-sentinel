@@ -2,7 +2,7 @@
 
 Single source of truth for **Claude, Copilot, and sub-agents**. `CLAUDE.md` and `.github/copilot-instructions.md` point here.
 
-Windows tray app: disk cleanup, driver updates through Windows Update, a security scan (crypto-miners, spyware, remote access, new network devices, optional packet capture) and a CPU temperature watch. Runs the jobs on its own schedule, emails reports, and updates itself from GitHub Releases (asks first, verifies the installer's SHA-256). Ships as a PyInstaller + Inno Setup Windows installer; runs elevated; not a PyPI package.
+Windows tray app: disk cleanup, driver updates through Windows Update, a security scan (crypto-miners, spyware, remote access, new network devices, optional packet capture) and a CPU temperature watch. Runs the jobs on its own schedule, emails reports, and updates itself from GitHub Releases (asks first, verifies the installer's SHA-256 and pinned Authenticode signer). Ships as a PyInstaller + Inno Setup Windows installer; runs elevated; not a PyPI package.
 
 ## Architecture
 
@@ -10,7 +10,7 @@ Windows tray app: disk cleanup, driver updates through Windows Update, a securit
 winsentinel/
   __init__.py      — __version__ (release-please), APP_NAME, REPO
   __main__.py      — CLI: run one job with the saved settings, print the report
-  paths.py         — data folder (%APPDATA%\win-sentinel, WIN_SENTINEL_HOME), logging
+  paths.py         — data folder (profile\AppData\Roaming\win-sentinel; WIN_SENTINEL_HOME only unelevated), link-safe create/prune, logging
   settings.py      — settings.json (validated per key) / state.json, Schedule + due_slot()
   report.py        — Context (stop flag, progress, items), Report, save_report(), table()
   jobs.py          — RUNNERS for the scheduled jobs + deliver() (save + email)
@@ -25,7 +25,7 @@ winsentinel/
   temperature.py   — WMI sensors (LibreHardwareMonitor > OpenHardwareMonitor > ACPI), CSV, alerts
   emailer.py       — SMTP send, password in Windows Credential Manager (keyring)
   startup.py       — "Start with Windows": Task Scheduler logon task (XML), elevated, no time limit
-  updater.py       — GitHub release lookup, verified download, silent installer launch
+  updater.py       — GitHub release lookup, download to the admin-only ProgramData folder, SHA-256 + pinned Authenticode signer, silent installer launch
   wmi.py           — WMI queries / late-bound COM through pywin32 (plain dicts out)
   authenticode.py  — WinVerifyTrust (embedded + catalog signatures) via ctypes
   winapi.py        — admin check, elevation, hidden subprocesses, open / reveal paths
@@ -48,6 +48,7 @@ scripts/generate_icon.py — assets/icon.ico + icon.png from desktop.render_icon
 - COM is per thread: `wmi.ensure_com()` (called by `query()`/`dispatch()`). Never pass COM objects between threads; convert to dataclasses / dicts in the thread that made them.
 - Late-bound COM only (`win32com.client.dynamic`): the frozen app can't generate makepy wrappers.
 - Windows paths in pure code: `ntpath`, not `pathlib` (tests run on Linux too).
+- The app is elevated, the user is not: never build a path to run, write or delete from the environment (`%SystemRoot%`, `%ProgramFiles%`, `%APPDATA%`, `%TEMP%`, `%USERNAME%`). Use `winapi.windows_dir()`, `known_folder()`, `user_profile()`, `current_user()`. Values from `settings.json` / `state.json` are data only. Data files go through `paths.create()` / `paths.prune()` (no links, own names only). Entry points call `winapi.scrub_for_app()` first. See SECURITY.md.
 - Windows-only calls stay behind `winapi.WINDOWS` checks and degrade to empty results / a clear error, so the pure logic stays testable with mocks.
 
 ## Jobs and threads
@@ -69,7 +70,8 @@ scripts/generate_icon.py — assets/icon.ico + icon.png from desktop.render_icon
 
 ## Updates and installer
 
-- The updater only installs a file whose SHA-256 matches the asset's GitHub `digest` or the `.sha256` asset; a mismatch is deleted. It always asks first.
+- The updater only installs a file whose SHA-256 matches the asset's GitHub `digest` or the `.sha256` asset and, with `require_signed_updates` on (default), whose embedded Authenticode signature matches `PINNED_SIGNERS` (checked after download and again at launch). A failure deletes the file. It always asks first.
+- Installers live in `%ProgramData%\win-sentinel\updates` (`winapi.secure_folder`: Administrators owner, protected SYSTEM + Administrators DACL), never in the user's data folder.
 - Inno Setup: admin install to Program Files; every `[Run]` that starts the app must run elevated (postinstall entries default to the non-elevated original user, which fails with error 740 on a `requireAdministrator` exe, hence `runascurrentuser`), `CloseApplications=yes`, `[InstallDelete]` of `_internal`, the app's `--quit` before files are replaced. Keep `AppId` stable. `/RELAUNCH=1` (passed by the updater) restarts the app after a silent install and skips re-creating the logon task.
 - `win-sentinel.exe --smoke-test` must exit 0: CI runs it on the built folder and after a silent install.
 

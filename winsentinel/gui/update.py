@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from winsentinel import APP_NAME, __version__, paths, updater
+from winsentinel import APP_NAME, __version__, paths, settings, updater
 from winsentinel.report import Cancelled, human_size
 
 logger = logging.getLogger("winsentinel")
@@ -80,7 +80,12 @@ class UpdateDialog(QDialog):
             notes.setMaximumHeight(220)
             layout.addWidget(notes)
         buttons = QDialogButtonBox()
-        if can_install and release.installable:
+        signed_ok = updater.can_install(bool(settings.load_settings()["require_signed_updates"]))
+        if can_install and release.installable and not signed_ok:
+            blocked = QLabel(updater.UNSIGNED_MESSAGE)
+            blocked.setWordWrap(True)
+            layout.addWidget(blocked)
+        if can_install and release.installable and signed_ok:
             size = f" ({human_size(release.size)})" if release.size else ""
             layout.addWidget(
                 QLabel(
@@ -110,7 +115,10 @@ class _Download(QObject):
     def run(self) -> None:
         try:
             path = updater.download(
-                self.release, lambda done, total: self.progress.emit(done, total), self.stop
+                self.release,
+                lambda done, total: self.progress.emit(done, total),
+                self.stop,
+                require_signed=bool(settings.load_settings()["require_signed_updates"]),
             )
         except Cancelled:
             self.failed.emit("")

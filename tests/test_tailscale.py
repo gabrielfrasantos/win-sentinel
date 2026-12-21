@@ -96,15 +96,26 @@ def test_status_and_lock_run_the_cli(monkeypatch):
 
 
 def test_find_cli_prefers_program_files(monkeypatch):
-    monkeypatch.setenv("ProgramFiles", r"C:\Program Files")
-    monkeypatch.delenv("ProgramW6432", raising=False)
+    monkeypatch.setenv("ProgramFiles", r"C:\Users\me\fake")
     installed = ntpath.join(r"C:\Program Files", "Tailscale", "tailscale.exe")
 
     def never(*args):
         raise AssertionError("PATH must not be consulted")
 
-    found = tailscale.find_cli(which=never, verify=never, is_file=lambda p: p == installed)
+    found = tailscale.find_cli(
+        which=never,
+        verify=never,
+        is_file=lambda p: p == installed,
+        program_files=lambda: r"C:\Program Files",
+    )
     assert found == installed
+
+
+def test_find_cli_program_files_is_the_known_folder(monkeypatch):
+    """%ProgramFiles% is user-settable; the known-folder API is not."""
+    monkeypatch.setenv("ProgramFiles", r"C:\Users\me\fake")
+    monkeypatch.setattr(tailscale.winapi, "known_folder", lambda name: f"KNOWN:{name}")
+    assert tailscale._program_files() == "KNOWN:ProgramFiles"
 
 
 @pytest.mark.parametrize(
@@ -116,17 +127,17 @@ def test_find_cli_prefers_program_files(monkeypatch):
     ],
 )
 def test_find_cli_on_path_needs_tailscale_signature(monkeypatch, signature, expected):
-    monkeypatch.delenv("ProgramFiles", raising=False)
-    monkeypatch.delenv("ProgramW6432", raising=False)
     found = tailscale.find_cli(
         which=lambda name: r"C:\Users\me\bin\tailscale.exe",
         verify=lambda path: signature,
         is_file=lambda p: False,
+        program_files=lambda: r"C:\Program Files",
     )
     assert found == expected
 
 
-def test_find_cli_missing(monkeypatch):
-    monkeypatch.delenv("ProgramFiles", raising=False)
-    monkeypatch.delenv("ProgramW6432", raising=False)
-    assert tailscale.find_cli(which=lambda n: None, is_file=lambda p: False) is None
+def test_find_cli_missing():
+    found = tailscale.find_cli(
+        which=lambda n: None, is_file=lambda p: False, program_files=lambda: r"C:\Program Files"
+    )
+    assert found is None

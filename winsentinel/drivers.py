@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
-import os
+import subprocess
 import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -277,7 +277,7 @@ def install(updates: Iterable[DriverUpdate], ctx: Context) -> InstallResult:
 
 def open_device_manager() -> None:
     if winapi.WINDOWS:
-        os.startfile("devmgmt.msc")
+        subprocess.Popen([winapi.system32("mmc.exe"), winapi.system32("devmgmt.msc")])
 
 
 def rescan_devices() -> None:

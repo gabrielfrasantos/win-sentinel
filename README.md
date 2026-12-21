@@ -81,9 +81,37 @@ the next start (once, about 90 s after the app starts).
 
 The app checks GitHub Releases at start and once a day (*Check for updates* any time,
 from the status bar or the tray). When there is a newer version it **asks first**;
-*Install now* downloads the installer, verifies its SHA-256 against the checksum
-published with the release (a mismatch is deleted, never run), installs it silently
-and restarts the app. A running job finishes first.
+*Install now* downloads the installer to `%ProgramData%\win-sentinel\updates` (a
+folder only SYSTEM and Administrators can write), verifies its SHA-256 against the
+checksum published with the release, then checks that it carries a valid Authenticode
+signature from a **pinned signer**, checks the signature again just before starting
+it, installs it silently and restarts the app. A file that fails any check is deleted,
+never run. A running job finishes first.
+
+**Updates require a signed installer** (Settings › App, on by default). Releases are
+not signed yet, so until a signing certificate is pinned the update dialog says so and
+offers the release page instead of *Install now*. Turning the setting off installs
+with the SHA-256 check alone, as before.
+
+#### Signed updates: what the maintainer sets up
+
+1. Create an [Azure Trusted Signing](https://learn.microsoft.com/azure/trusted-signing/)
+   account and a *Public Trust* certificate profile (identity validation takes a few
+   days), and an Entra app registration with the *Trusted Signing Certificate Profile
+   Signer* role on that profile.
+2. Add repository secrets `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`,
+   `TRUSTED_SIGNING_ENDPOINT` (e.g. `https://weu.codesigning.azure.net/`),
+   `TRUSTED_SIGNING_ACCOUNT` and `TRUSTED_SIGNING_PROFILE`.
+3. Uncomment *Sign the installer* in `.github/workflows/build-installers.yml` and pin
+   the action to a commit SHA. It runs before the checksum is written.
+4. Sign one build, then read its signature (file *Properties › Digital Signatures*, or
+   `authenticode.signature()` on Windows). Trusted Signing renews the leaf certificate
+   every few days, so pin the leaf's **subject** (its CN) together with the SHA-256
+   thumbprint of the **issuing CA** in its chain, in `updater.PINNED_SIGNERS`:
+   `PinnedSigner("Your Name", "<sha-256 of the intermediate CA>")`.
+5. Release. Versions with the pin install later versions signed by that signer only;
+   a version without a pin can't verify a signer, so the first signed release has to
+   be installed by hand (or with the setting off).
 
 ## Coming from the PowerShell scripts
 
@@ -121,6 +149,12 @@ Findings are leads, not verdicts. Levels:
 The **first** scan records every device on the network as known; later scans report
 devices they haven't seen before. Phones and laptops often use a randomized MAC per
 network, which the finding points out.
+
+**Trust** hides a finding from later scans. Trusted findings that are still present
+are listed right after the findings under *Trusted findings, hidden*, with their key:
+the Trust list lives in `settings.json`, which any program running as you can edit, so
+a hidden finding is never silently gone. See [SECURITY.md](SECURITY.md) for what the
+app trusts.
 
 ### Remote Desktop and Tailscale
 
@@ -166,7 +200,10 @@ over plain DNS (not a browser's DNS-over-HTTPS). Captures are saved as `.pcap` i
 
 ## Files
 
-`%APPDATA%\win-sentinel` (or `WIN_SENTINEL_HOME`):
+`%APPDATA%\win-sentinel` (located from the profile path Windows records, not from the
+`%APPDATA%` variable; `WIN_SENTINEL_HOME` overrides it only when the app runs without
+administrator rights). The app refuses to use these folders if one is a symlink or
+junction, and prunes only files with its own names:
 
 | File | What |
 |---|---|
@@ -176,7 +213,9 @@ over plain DNS (not a browser's DNS-over-HTTPS). Captures are saved as `.pcap` i
 | `reports/` | one text report per run (180 days) |
 | `temperature/` | `temp_YYYYMMDD.csv` (30 days) |
 | `captures/` | packet captures (14 days) |
-| `updates/` | the downloaded installer and its log |
+
+Downloaded installers and the installer's log go to `%ProgramData%\win-sentinel\updates`
+(SYSTEM and Administrators only).
 
 ## Development
 
