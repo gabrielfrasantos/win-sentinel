@@ -2,12 +2,14 @@
 how Defender is doing and which devices share the network, then hands it to
 ``rules.evaluate()`` for the findings.
 
-Sources: psutil (processes, connections, services), WMI (Defender, firewall, DNS
-cache, GPU engines, ARP table, WMI event consumers), the Task Scheduler COM API,
-the registry (winreg) and WinVerifyTrust for signatures. Nothing here changes the
-system (the LAN sweep only sends one empty UDP packet per address so the ARP table
-fills up). Each source is independent: one that fails is noted in
-``SecurityScan.errors`` and the scan carries on.
+Sources: psutil (processes, connections, services, addresses), WMI (Defender,
+firewall profiles and Remote Desktop rules, DNS cache, GPU engines, ARP table, WMI event
+consumers), the Task Scheduler and UPnP NAT COM APIs, the Security event log, the
+account lockout policy, the registry (winreg), the Tailscale CLI and WinVerifyTrust for
+signatures. Nothing here changes the system (the LAN sweep only sends one empty UDP
+packet per address so the ARP table fills up). Each source is independent: one that
+fails is noted in ``SecurityScan.errors`` and the scan carries on; a source that isn't
+there (Tailscale not installed, UPnP off) is no data, not an error.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from winsentinel import capture, settings, winapi, wmi
+from winsentinel import capture, settings, tailscale, winapi, wmi
 from winsentinel.report import ALERT, NOTICE, OK, Context, Report, table
 
 logger = logging.getLogger(__name__)
@@ -118,6 +120,18 @@ class Device:
 
 
 @dataclass
+class TailnetPeer:
+    id: str
+    name: str
+    dns: str = ""
+    os: str = ""
+    ips: tuple[str, ...] = ()
+    online: bool = False
+    first_seen: str = ""
+    new: bool = False
+
+
+@dataclass
 class SystemInfo:
     """What the system collectors returned, section by section."""
 
@@ -136,6 +150,13 @@ class SystemInfo:
     registry: dict[str, Any] = field(default_factory=dict)
     hosts_redirects: list[tuple[str, str]] = field(default_factory=list)
     hosts_blocks: int = 0
+    addresses: list[str] = field(default_factory=list)
+    rdp_firewall: list[dict[str, Any]] | None = None
+    upnp: list[dict[str, Any]] = field(default_factory=list)
+    logons: list[dict[str, Any]] = field(default_factory=list)
+    lockout: dict[str, Any] | None = None
+    tailscale: dict[str, Any] | None = None
+    tailnet_lock: bool | None = None
 
     def names_for(self, ip: str) -> tuple[str, ...]:
         names = {
@@ -156,10 +177,12 @@ class SecurityScan:
     listeners: list[Listener] = field(default_factory=list)
     autostarts: list[Autostart] = field(default_factory=list)
     devices: list[Device] = field(default_factory=list)
+    peers: list[TailnetPeer] = field(default_factory=list)
     info: SystemInfo = field(default_factory=SystemInfo)
     capture: capture.CaptureSummary | None = None
     errors: list[str] = field(default_factory=list)
     devices_baselined: bool = False
+    peers_baselined: bool = False
 
     def active(self, ignored: Iterable[str]) -> list[Finding]:
         skip = set(ignored)
@@ -172,6 +195,23 @@ def is_external(ip: str) -> bool:
     except ValueError:
         return False
     return addr.is_global and not addr.is_multicast
+
+
+TAILSCALE_NETS = (
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fd7a:115c:a1e0::/48"),
+)
+
+
+def is_tailscale(ip: str) -> bool:
+    """True for a Tailscale (CGNAT 100.64.0.0/10 or fd7a:115c:a1e0::/48) address."""
+    try:
+        addr = ipaddress.ip_address(ip.split("%")[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return any(addr.version == net.version and addr in net for net in TAILSCALE_NETS)
 
 
 STANDARD_CIMV2 = r"root\StandardCimv2"
@@ -380,6 +420,159 @@ def _neighbors() -> list[dict[str, Any]]:
     ]
 
 
+RDP_RULE_GROUP = "@FirewallAPI.dll,-28752"
+FW_ENABLED, FW_INBOUND, FW_ALLOW = 1, 1, 2
+
+
+def _wql_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _rdp_firewall() -> list[dict[str, Any]]:
+    """Windows Firewall rules of the Remote Desktop group (language-independent name)
+    with the remote addresses they allow."""
+    rules = wmi.query(
+        "SELECT InstanceID, ElementName, DisplayName, Enabled, Direction, Action "
+        f"FROM MSFT_NetFirewallRule WHERE RuleGroup = '{_wql_string(RDP_RULE_GROUP)}'",
+        STANDARD_CIMV2,
+    )
+    out = []
+    for r in rules:
+        instance = str(r.get("InstanceID") or "")
+        filters = wmi.query(
+            "SELECT RemoteAddress FROM MSFT_NetAddressFilter "
+            f"WHERE InstanceID = '{_wql_string(instance)}'",
+            STANDARD_CIMV2,
+        )
+        remote: list[str] = []
+        for f in filters:
+            value = f.get("RemoteAddress")
+            if isinstance(value, list):
+                remote.extend(str(v) for v in value if v)
+            elif value:
+                remote.append(str(value))
+        out.append(
+            {
+                "name": str(r.get("ElementName") or instance),
+                "display": str(r.get("DisplayName") or ""),
+                "enabled": int(r.get("Enabled") or 0) == FW_ENABLED,
+                "inbound": int(r.get("Direction") or 0) == FW_INBOUND,
+                "allow": int(r.get("Action") or 0) == FW_ALLOW,
+                "remote": remote,
+            }
+        )
+    return out
+
+
+def _upnp() -> list[dict[str, Any]]:
+    """Port mappings the router reports over UPnP; empty when UPnP is off or absent."""
+    nat = wmi.dispatch("HNetCfg.NATUPnP")
+    mappings = nat.StaticPortMappingCollection
+    if mappings is None:
+        return []
+    out = []
+    for m in mappings:
+        out.append(
+            {
+                "protocol": str(m.Protocol or "").upper(),
+                "external_port": int(m.ExternalPort or 0),
+                "internal_port": int(m.InternalPort or 0),
+                "client": str(m.InternalClient or ""),
+                "enabled": bool(m.Enabled),
+                "description": str(m.Description or ""),
+            }
+        )
+    return out
+
+
+LOGON_WINDOW_MS = 24 * 3600 * 1000
+MAX_LOGON_EVENTS = 5000
+LOGON_QUERIES = (
+    f"*[System[EventID=4625 and TimeCreated[timediff(@SystemTime) <= {LOGON_WINDOW_MS}]]]",
+    f"*[System[EventID=4624 and TimeCreated[timediff(@SystemTime) <= {LOGON_WINDOW_MS}]]"
+    " and EventData[Data[@Name='LogonType']='10']]",
+)
+_EVENT_NS = "{http://schemas.microsoft.com/win/2004/08/events/event}"
+LOGON_FIELDS = ("TargetUserName", "TargetDomainName", "LogonType", "IpAddress", "WorkstationName")
+
+
+def parse_logon_event(xml_text: str) -> dict[str, Any]:
+    """The fields of a 4624 / 4625 event's XML the logon rules use."""
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(xml_text)
+    system = root.find(f"{_EVENT_NS}System")
+    event_id = system.findtext(f"{_EVENT_NS}EventID", "") if system is not None else ""
+    created = system.find(f"{_EVENT_NS}TimeCreated") if system is not None else None
+    data = {
+        str(d.get("Name")): (d.text or "").strip()
+        for d in root.iter(f"{_EVENT_NS}Data")
+        if d.get("Name") in LOGON_FIELDS
+    }
+    return {
+        "id": int(event_id or 0),
+        "time": str(created.get("SystemTime") or "")[:19] if created is not None else "",
+        "account": data.get("TargetUserName", ""),
+        "domain": data.get("TargetDomainName", ""),
+        "type": int(data.get("LogonType") or 0) if data.get("LogonType", "").isdigit() else 0,
+        "ip": data.get("IpAddress", ""),
+        "workstation": data.get("WorkstationName", ""),
+    }
+
+
+def _logons() -> list[dict[str, Any]]:
+    """Failed logons (4625) and Remote Desktop logons (4624, type 10) of the last 24 h."""
+    import win32evtlog
+
+    out: list[dict[str, Any]] = []
+    for xpath in LOGON_QUERIES:
+        flags = win32evtlog.EvtQueryChannelPath | win32evtlog.EvtQueryReverseDirection
+        handle = win32evtlog.EvtQuery("Security", flags, xpath)
+        read = 0
+        while read < MAX_LOGON_EVENTS:
+            events = win32evtlog.EvtNext(handle, 100)
+            if not events:
+                break
+            for event in events:
+                xml_text = win32evtlog.EvtRender(event, win32evtlog.EvtRenderEventXml)
+                out.append(parse_logon_event(xml_text))
+            read += len(events)
+    return out
+
+
+def _lockout() -> list[dict[str, Any]]:
+    import win32net
+
+    modals = win32net.NetUserModalsGet(None, 3)
+    return [
+        {
+            "threshold": int(modals.get("lockout_threshold") or 0),
+            "duration": int(modals.get("lockout_duration") or 0),
+        }
+    ]
+
+
+def _addresses() -> list[str]:
+    import psutil
+
+    return sorted(
+        {
+            a.address.split("%")[0]
+            for addrs in psutil.net_if_addrs().values()
+            for a in addrs
+            if a.family in (socket.AF_INET, socket.AF_INET6)
+        }
+    )
+
+
+def _tailscale() -> list[dict[str, Any]]:
+    return [tailscale.status()]
+
+
+def _tailnet_lock() -> list[bool | None]:
+    return [tailscale.lock_enabled()]
+
+
 COLLECTORS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("route", _route),
     ("gpu", _gpu),
@@ -393,12 +586,22 @@ COLLECTORS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("firewall", _firewall),
     ("wmi", _wmi_consumers),
     ("neighbors", _neighbors),
+    ("addresses", _addresses),
+    ("rdp_firewall", _rdp_firewall),
+    ("upnp", _upnp),
+    ("logons", _logons),
+    ("lockout", _lockout),
+    ("tailscale", _tailscale),
+    ("tailnet_lock", _tailnet_lock),
 )
 
 
 def collect_system(ctx: Context) -> tuple[SystemInfo, list[str]]:
     """Run every collector; one that fails becomes an error line, not a failed scan."""
-    ctx.progress("Reading Defender, firewall, scheduled tasks, DNS cache and GPU use...")
+    ctx.progress(
+        "Reading Defender, firewall, scheduled tasks, DNS cache, GPU use, Remote Desktop "
+        "and Tailscale..."
+    )
     data: dict[str, Any] = {}
     errors: list[str] = []
     for name, collect in COLLECTORS:
@@ -409,6 +612,9 @@ def collect_system(ctx: Context) -> tuple[SystemInfo, list[str]]:
             errors.append(f"{name}: {wmi.com_message(e)}")
     defender = data.get("defender") or []
     route = data.get("route") or []
+    lockout = data.get("lockout") or []
+    tail = data.get("tailscale") or []
+    lock = data.get("tailnet_lock") or []
     info = SystemInfo(
         dns=data.get("dns", []),
         tasks=data.get("tasks", []),
@@ -422,6 +628,13 @@ def collect_system(ctx: Context) -> tuple[SystemInfo, list[str]]:
         gpu=parse_gpu(data.get("gpu", [])),
         neighbors=data.get("neighbors", []),
         route=route[0] if route else None,
+        addresses=data.get("addresses", []),
+        rdp_firewall=data.get("rdp_firewall"),
+        upnp=data.get("upnp", []),
+        logons=data.get("logons", []),
+        lockout=lockout[0] if lockout else None,
+        tailscale=tail[0] if tail else None,
+        tailnet_lock=lock[0] if lock else None,
     )
     return info, errors
 
@@ -538,6 +751,7 @@ IFEO = r"Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Optio
 APPINIT = r"Software\Microsoft\Windows NT\CurrentVersion\Windows"
 INTERNET_SETTINGS = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 TERMINAL_SERVER = r"System\CurrentControlSet\Control\Terminal Server"
+RDP_TCP = TERMINAL_SERVER + r"\WinStations\RDP-Tcp"
 
 
 def _reg_values(hive: str, key: str) -> dict[str, Any]:
@@ -601,6 +815,11 @@ def read_registry() -> dict[str, Any]:
         "appinit": _reg_values(_HKLM, APPINIT),
         "proxy": _reg_values(_HKCU, INTERNET_SETTINGS),
         "rdp": _reg_values(_HKLM, TERMINAL_SERVER),
+        "rdp_tcp": {
+            k: v
+            for k, v in _reg_values(_HKLM, RDP_TCP).items()
+            if k in ("UserAuthentication", "PortNumber", "SecurityLayer")
+        },
     }
 
 
@@ -827,6 +1046,44 @@ def lan_devices(
     return ordered, table_
 
 
+def tailnet_peers(
+    info: SystemInfo, known: dict[str, Any] | None, now: dt.datetime
+) -> tuple[list[TailnetPeer], dict[str, Any]] | None:
+    """Tailnet peers marked new when their node ID wasn't seen before, and the updated
+    known-peers table; None unless Tailscale is running (no peer list to trust). With no
+    table yet (first scan) every peer is recorded as known."""
+    ts = info.tailscale
+    if not ts or ts.get("backend") != tailscale.RUNNING:
+        return None
+    first_scan = known is None
+    table_ = dict(known or {})
+    stamp = now.isoformat(timespec="seconds")
+    peers: list[TailnetPeer] = []
+    for raw in ts.get("peers") or []:
+        node = str(raw.get("id") or "")
+        if not node:
+            continue
+        peer = TailnetPeer(
+            node,
+            str(raw.get("name") or ""),
+            str(raw.get("dns") or ""),
+            str(raw.get("os") or ""),
+            tuple(str(ip) for ip in raw.get("ips") or []),
+            bool(raw.get("online")),
+        )
+        entry = table_.get(node)
+        if isinstance(entry, dict):
+            peer.first_seen = str(entry.get("first_seen") or "")
+        else:
+            peer.first_seen = stamp
+            peer.new = not first_scan
+            entry = {"first_seen": stamp}
+        entry.update(name=peer.name, dns=peer.dns, os=peer.os, last_seen=stamp)
+        table_[node] = entry
+        peers.append(peer)
+    return peers, table_
+
+
 def _apply_signatures(scan: SecurityScan, sigs: dict[str, tuple[str, str]]) -> None:
     for p in scan.processes:
         if p.exe and p.exe.lower() in sigs:
@@ -903,6 +1160,14 @@ def scan(
             result.devices_baselined = table_known is None
             settings.save_state(known_devices=table_)
 
+    known_peers = settings.load_state().get("known_tailnet_peers")
+    peers_known = known_peers if isinstance(known_peers, dict) else None
+    tailnet = tailnet_peers(result.info, peers_known, dt.datetime.now())
+    if tailnet is not None:
+        result.peers, peer_table = tailnet
+        result.peers_baselined = peers_known is None
+        settings.save_state(known_tailnet_peers=peer_table)
+
     if capture_seconds:
         found = network or local_network()
         if found is None:
@@ -972,6 +1237,19 @@ def report(result: SecurityScan, ignored: Iterable[str] = ()) -> Report:
         if result.devices_baselined:
             parts.append(
                 f"First scan: {len(result.devices)} device(s) recorded as known; "
+                "new ones will be reported from now on."
+            )
+    if result.peers:
+        rows = [
+            (p.name, p.dns, ", ".join(p.ips[:2]), p.os, "online" if p.online else "", "NEW" * p.new)
+            for p in result.peers
+        ]
+        parts.append(
+            "Tailnet devices:\n" + table(rows, ("Name", "DNS name", "Address", "OS", "", ""))
+        )
+        if result.peers_baselined:
+            parts.append(
+                f"First scan: {len(result.peers)} tailnet device(s) recorded as known; "
                 "new ones will be reported from now on."
             )
     if result.capture and not result.capture.error:
