@@ -77,7 +77,9 @@ def test_names_for_uses_dns_cache():
 
 def test_autostarts_from_collected_info(monkeypatch):
     monkeypatch.setattr(security, "services", lambda: [])
-    monkeypatch.setenv("TEMP", r"C:\Users\me\AppData\Local\Temp")
+    monkeypatch.setattr(
+        security, "trusted_vars", lambda: {"TEMP": r"C:\Users\me\AppData\Local\Temp"}
+    )
     info = SystemInfo(
         registry={"run": [(r"HKCU\Run", "Updater", r"%TEMP%\upd.exe /silent")]},
         startup=[{"file": r"C:\S\app.lnk", "target": r"C:\Apps\app.exe", "arguments": "-m"}],
