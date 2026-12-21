@@ -703,3 +703,101 @@ def test_task_runlevel(task, expected, monkeypatch):
     found = rules.task_runlevel(SystemInfo(tasks=[task]))
     assert [f.key for f in found] == expected
     assert all(f.severity == "warning" for f in found)
+
+
+# --- Baseline hardening ---------------------------------------------------------------
+
+DEFENDER_ON = {"realtime": True, "antivirus": True, "signature_age": 1}
+
+
+def hard_keys(**fields):
+    return {f.key: f.severity for f in rules.hardening(SystemInfo(**fields))}
+
+
+def test_tamper_protection():
+    assert hard_keys(defender=DEFENDER_ON, tamper_protected=False) == {
+        "defender-tamper-off": "warning"
+    }
+    assert hard_keys(defender=DEFENDER_ON, tamper_protected=True) == {}
+    assert hard_keys(defender=DEFENDER_ON, tamper_protected=None) == {}
+    other_av = [{"name": "Other AV", "state": 0x1000}]
+    assert hard_keys(defender=DEFENDER_ON, tamper_protected=False, antivirus=other_av) == {}
+
+
+def test_bitlocker():
+    volumes = [
+        {"drive": "C:", "protection": "off", "system": True},
+        {"drive": "D:", "protection": "off", "system": False},
+    ]
+    assert hard_keys(bitlocker=volumes) == {"bitlocker-off:c:": "warning"}
+    assert hard_keys(bitlocker=[{"drive": "C:", "protection": "on", "system": True}]) == {}
+    assert hard_keys(bitlocker=[{"drive": "C:", "protection": "unknown", "system": True}]) == {}
+    assert hard_keys(bitlocker=[]) == {}
+
+
+@pytest.mark.parametrize(
+    "registry, expected",
+    [
+        ({"uac": {"EnableLUA": 0}}, {"uac-off": "critical"}),
+        ({"uac": {"EnableLUA": 1}}, {}),
+        ({"uac": {}}, {}),
+        ({"lsa": {}}, {"lsa-protection-off": "info"}),
+        ({"lsa": {"RunAsPPL": 0}}, {"lsa-protection-off": "info"}),
+        ({"lsa": {"RunAsPPL": 1}}, {}),
+        ({"lsa": {"RunAsPPL": 2}}, {}),
+        ({}, {}),
+    ],
+)
+def test_uac_and_lsa(registry, expected):
+    assert hard_keys(registry=registry) == expected
+
+
+def test_smb1_updates_and_guest():
+    assert hard_keys(smb1=True) == {"smb1-on": "warning"}
+    assert hard_keys(smb1=False) == hard_keys(smb1=None) == {}
+    stale = {"last": "2026-10-01", "days": 81, "source": "Windows Update history"}
+    found = rules.hardening(SystemInfo(updates=stale))
+    assert [(f.key, f.severity) for f in found] == [("updates-stale", "warning")]
+    assert "81 days" in found[0].title and "2026-10-01" in found[0].detail
+    assert hard_keys(updates={"last": "2026-12-01", "days": 20}) == {}
+    assert hard_keys(updates=None) == {}
+    assert hard_keys(guest={"name": "Guest", "enabled": True}) == {"guest-enabled": "warning"}
+    assert hard_keys(guest={"name": "Guest", "enabled": False}) == hard_keys(guest=None) == {}
+
+
+def test_private_profile_on_a_shared_network():
+    profiles = [
+        {"name": "HomeWiFi", "interface": 7, "category": "Private"},
+        {"name": "Tailscale", "interface": 12, "category": "Private"},
+        {"name": "Office", "interface": 9, "category": "Public"},
+    ]
+    route = {"interface": 7, "gateway": "192.168.1.1"}
+    router = Device("192.168.1.1", "AA-BB-CC-00-11-22", router=True)
+    phone = Device("192.168.1.37", "DA-11-22-33-44-55")
+    info = SystemInfo(net_profiles=profiles, route=route)
+    found = rules.network_profile(SecurityScan(devices=[router, phone], info=info))
+    assert [(f.key, f.severity) for f in found] == [("network-private:homewifi", "info")]
+    assert rules.network_profile(SecurityScan(devices=[router], info=info)) == []
+    assert rules.network_profile(SecurityScan(devices=[router, phone])) == []
+    public = [{**profiles[0], "category": "Public"}]
+    assert (
+        rules.network_profile(SecurityScan(devices=[phone], info=SystemInfo(net_profiles=public)))
+        == []
+    )
+
+
+def test_new_group_members():
+    scan = SecurityScan(
+        new_members=[
+            {"group": "S-1-5-32-544", "sid": "S-1-5-21-1-2-3-1005", "name": "HOST\\helper"},
+            {"group": "S-1-5-32-555", "sid": "S-1-5-21-1-2-3-1006", "name": ""},
+        ]
+    )
+    found = rules.group_members(scan)
+    assert [(f.key, f.severity) for f in found] == [
+        ("group-member:S-1-5-32-544:S-1-5-21-1-2-3-1005", "warning"),
+        ("group-member:S-1-5-32-555:S-1-5-21-1-2-3-1006", "warning"),
+    ]
+    assert "Administrators: HOST\\helper" in found[0].title
+    assert "Remote Desktop Users: S-1-5-21-1-2-3-1006" in found[1].title
+    assert rules.group_members(SecurityScan()) == []
