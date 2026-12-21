@@ -170,13 +170,13 @@ def test_rdp_firewall_collector_joins_address_filters(monkeypatch):
             return [
                 {
                     "InstanceID": "RemoteDesktop-UserMode-In-TCP",
-                    "Name": "RemoteDesktop-UserMode-In-TCP",
+                    "ElementName": "RemoteDesktop-UserMode-In-TCP",
                     "DisplayName": "Remote Desktop - User Mode (TCP-In)",
                     "Enabled": 1,
                     "Direction": 1,
                     "Action": 2,
                 },
-                {"InstanceID": "x'y", "Name": "x'y", "Enabled": 2, "Direction": 1, "Action": 2},
+                {"InstanceID": "x'y", "Enabled": 2, "Direction": 1, "Action": 2},
             ]
         if "RemoteDesktop" in wql:
             return [{"RemoteAddress": ["100.64.0.0/255.192.0.0"]}]

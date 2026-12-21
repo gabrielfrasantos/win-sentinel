@@ -659,7 +659,7 @@ def _rdp_firewall() -> list[dict[str, Any]]:
     """Windows Firewall rules of the Remote Desktop group (language-independent name)
     with the remote addresses they allow."""
     rules = wmi.query(
-        "SELECT InstanceID, Name, DisplayName, Enabled, Direction, Action "
+        "SELECT InstanceID, ElementName, DisplayName, Enabled, Direction, Action "
         f"FROM MSFT_NetFirewallRule WHERE RuleGroup = '{_wql_string(RDP_RULE_GROUP)}'",
         STANDARD_CIMV2,
     )
@@ -680,7 +680,7 @@ def _rdp_firewall() -> list[dict[str, Any]]:
                 remote.append(str(value))
         out.append(
             {
-                "name": str(r.get("Name") or instance),
+                "name": str(r.get("ElementName") or instance),
                 "display": str(r.get("DisplayName") or ""),
                 "enabled": int(r.get("Enabled") or 0) == FW_ENABLED,
                 "inbound": int(r.get("Direction") or 0) == FW_INBOUND,
