@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import re
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ logger = logging.getLogger(__name__)
 OK, NOTICE, ALERT, ERROR = "ok", "notice", "alert", "error"
 SEVERITY_ORDER = {OK: 0, NOTICE: 1, ALERT: 2, ERROR: 3}
 REPORT_RETENTION = dt.timedelta(days=180)
+REPORT_NAME = re.compile(r"\d{8}-\d{6}-[A-Za-z0-9_-]+\.txt")
 
 
 class Cancelled(Exception):
@@ -91,14 +93,10 @@ def save_report(report: Report) -> Path:
     """Write the report to reports/ and drop reports older than REPORT_RETENTION."""
     folder = paths.reports_dir()
     path = folder / f"{report.created:%Y%m%d-%H%M%S}-{report.job}.txt"
-    path.write_text(report.text(), encoding="utf-8")
+    with paths.create(path) as f:
+        f.write(report.text())
     cutoff = (dt.datetime.now() - REPORT_RETENTION).timestamp()
-    for old in folder.glob("*.txt"):
-        try:
-            if old.stat().st_mtime < cutoff:
-                old.unlink()
-        except OSError as e:
-            logger.debug("Could not prune %s: %s", old, e)
+    paths.prune(folder, REPORT_NAME, lambda e: e.stat(follow_symlinks=False).st_mtime < cutoff)
     return path
 
 

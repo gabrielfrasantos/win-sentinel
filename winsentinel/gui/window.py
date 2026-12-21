@@ -370,8 +370,11 @@ class MainWindow(QMainWindow):
             return
         self._pending_installer = None
         try:
-            updater.launch_installer(installer)
-        except OSError as e:
+            updater.launch_installer(
+                installer,
+                require_signed=bool(settings.load_settings()["require_signed_updates"]),
+            )
+        except (updater.UpdateError, OSError) as e:
             QMessageBox.warning(self, "Update", f"Could not start the installer:\n{e}")
             return
         QApplication.quit()

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime as dt
+import functools
 import ipaddress
 import logging
 import ntpath
@@ -538,16 +539,14 @@ def task_acls(tasks: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]
 
 
 def startup_folders() -> list[Path]:
-    folders = []
-    if os.environ.get("APPDATA"):
-        folders.append(
-            Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup"
-        )
-    if os.environ.get("ProgramData"):
-        folders.append(
-            Path(os.environ["ProgramData"]) / "Microsoft/Windows/Start Menu/Programs/StartUp"
-        )
-    return folders
+    """The user's and the machine's Startup folders, from trusted sources (a program
+    running as the user could set %APPDATA% to hide its own Startup entry)."""
+    known = trusted_vars()
+    return [
+        Path(known[var]) / "Microsoft/Windows/Start Menu/Programs" / name
+        for var, name in (("APPDATA", "Startup"), ("PROGRAMDATA", "StartUp"))
+        if var in known
+    ]
 
 
 def _startup() -> list[dict[str, Any]]:
@@ -849,7 +848,7 @@ PROTECTION = {0: "off", 1: "on", 2: "unknown"}
 
 def _bitlocker() -> list[dict[str, Any]]:
     """Encryptable volumes; the namespace is missing on editions without BitLocker."""
-    system_drive = (os.environ.get("SystemDrive") or "C:").upper()
+    system_drive = str(winapi.windows_dir())[:2].upper()  # not %SystemDrive%: user-settable
     rows = wmi.query(
         "SELECT DriveLetter, ProtectionStatus FROM Win32_EncryptableVolume", BITLOCKER_NS
     )
@@ -1124,8 +1123,43 @@ def network_connections(procs: list[Proc]) -> tuple[list[Conn], list[Listener]]:
     return conns, listeners
 
 
+@functools.cache
+def trusted_vars() -> dict[str, str]:
+    """Values for the common %VARS% of task and autostart commands, read from sources a
+    standard user can't redirect (upper-case names). Anything else comes from the
+    environment, which only affects how a path is displayed and checked."""
+    out: dict[str, str] = {}
+    if not winapi.WINDOWS:
+        return out
+    windows = winapi.windows_dir()
+    out["SYSTEMROOT"] = out["WINDIR"] = str(windows)
+    out["SYSTEMDRIVE"] = str(windows)[:2]
+    try:
+        out["PROGRAMFILES"] = out["PROGRAMW6432"] = str(winapi.known_folder("ProgramFiles"))
+        out["PROGRAMDATA"] = out["ALLUSERSPROFILE"] = str(winapi.known_folder("ProgramData"))
+    except OSError as e:
+        logger.debug("Known folders unreadable: %s", e)
+    try:
+        profile = winapi.user_profile()
+    except OSError as e:
+        logger.debug("Profile folder unreadable: %s", e)
+    else:
+        local = profile / "AppData" / "Local"
+        out["USERPROFILE"] = str(profile)
+        out["APPDATA"] = str(profile / "AppData" / "Roaming")
+        out["LOCALAPPDATA"] = str(local)
+        out["TEMP"] = out["TMP"] = str(local / "Temp")
+    return out
+
+
 def _expand_env(text: str) -> str:
-    return re.sub(r"%([^%]+)%", lambda m: os.environ.get(m.group(1), m.group(0)), text)
+    known = trusted_vars()
+
+    def value(m: re.Match[str]) -> str:
+        name = m.group(1)
+        return known.get(name.upper()) or os.environ.get(name, m.group(0))
+
+    return re.sub(r"%([^%]+)%", value, text)
 
 
 _EXECUTABLE = re.compile(
@@ -1671,6 +1705,14 @@ def report(result: SecurityScan, ignored: Iterable[str] = ()) -> Report:
         parts.append("Findings:\n" + table(rows, ("Level", "Area", "Finding", "Details")))
     else:
         parts.append("No findings.")
+    skip = set(ignored)
+    hidden = [f for f in result.findings if f.key in skip]
+    if hidden:
+        rows = [(f.severity.upper(), f.title, f.key) for f in hidden]
+        parts.append(
+            f"Trusted findings, hidden ({len(hidden)}; the Trust list is kept in settings.json, "
+            "which this Windows account can change):\n" + table(rows, ("Level", "Finding", "Key"))
+        )
     top = sorted(result.processes, key=lambda p: p.cpu + p.gpu, reverse=True)[:10]
     if top:
         rows = [
@@ -1762,11 +1804,7 @@ def end_process(pid: int) -> str:
 
 
 def mpcmdrun() -> Path:
-    return (
-        Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
-        / "Windows Defender"
-        / "MpCmdRun.exe"
-    )
+    return winapi.known_folder("ProgramFiles") / "Windows Defender" / "MpCmdRun.exe"
 
 
 def defender_quick_scan(ctx: Context) -> Report:

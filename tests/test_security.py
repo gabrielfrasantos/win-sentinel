@@ -77,7 +77,9 @@ def test_names_for_uses_dns_cache():
 
 def test_autostarts_from_collected_info(monkeypatch):
     monkeypatch.setattr(security, "services", lambda: [])
-    monkeypatch.setenv("TEMP", r"C:\Users\me\AppData\Local\Temp")
+    monkeypatch.setattr(
+        security, "trusted_vars", lambda: {"TEMP": r"C:\Users\me\AppData\Local\Temp"}
+    )
     info = SystemInfo(
         registry={"run": [(r"HKCU\Run", "Updater", r"%TEMP%\upd.exe /silent")]},
         startup=[{"file": r"C:\S\app.lnk", "target": r"C:\Apps\app.exe", "arguments": "-m"}],
@@ -112,6 +114,9 @@ def test_report_counts_and_ignored():
     quiet = security.report(scan, ignored=["miner:x", "remote:anydesk"])
     assert quiet.severity == "ok" and quiet.subject == "Security scan: nothing suspicious"
     assert security.report(scan, ignored=["miner:x"]).severity == "notice"
+    # settings.json is user-writable: a trusted finding is hidden, never silently gone
+    assert "Trusted findings, hidden (2" in quiet.body and "miner:x" in quiet.body
+    assert "Trusted findings" not in report.body
 
 
 def test_full_scan_off_windows(monkeypatch):
@@ -537,6 +542,25 @@ def test_tasks_collector_reads_the_principal(monkeypatch):
     ]
 
 
+def test_task_variables_come_from_trusted_sources(monkeypatch, tmp_path):
+    monkeypatch.setattr(security.winapi, "WINDOWS", True)
+    monkeypatch.setattr(security.winapi, "windows_dir", lambda: security.Path(r"C:\Windows"))
+    monkeypatch.setattr(security.winapi, "known_folder", lambda name: security.Path(rf"C:\{name}"))
+    monkeypatch.setattr(security.winapi, "user_profile", lambda: security.Path(r"C:\Users\me"))
+    monkeypatch.setenv("ProgramData", r"C:\Users\me\fake")
+    monkeypatch.setenv("APPDATA", r"C:\Users\me\fake")
+    monkeypatch.setenv("WS_OTHER", "other")
+    security.trusted_vars.cache_clear()
+    try:
+        assert security._expand_env(r"%programdata%\x %WS_OTHER% %NOPE%") == (
+            r"C:\ProgramData\x other %NOPE%"
+        )
+        folders = [str(f) for f in security.startup_folders()]
+        assert all("fake" not in f for f in folders) and len(folders) == 2
+    finally:
+        security.trusted_vars.cache_clear()
+
+
 # --- Baseline hardening collectors -------------------------------------------------
 
 
@@ -603,7 +627,8 @@ def test_hardening_collectors(monkeypatch):
         raise AssertionError(wql)
 
     monkeypatch.setattr(security.wmi, "query", query)
-    monkeypatch.setenv("SystemDrive", "C:")
+    monkeypatch.setenv("SystemDrive", "D:")  # user-set; must not move the system drive
+    monkeypatch.setattr(security.winapi, "windows_dir", lambda: security.Path(r"C:\Windows"))
     assert security._tamper() == [False]
     assert security._net_profiles() == [
         {"name": "HomeWiFi", "interface": 7, "alias": "Wi-Fi", "category": "Private"}

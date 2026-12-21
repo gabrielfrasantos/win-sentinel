@@ -150,6 +150,14 @@ class ScheduleTab(QWidget):
         self.updates_check.toggled.connect(
             lambda on: settings.save_settings({"check_updates": bool(on)})
         )
+        self.signed_check = QCheckBox(
+            "Require a signed installer for updates (recommended; without it, only the "
+            "SHA-256 published on GitHub is checked)"
+        )
+        self.signed_check.setChecked(bool(s["require_signed_updates"]))
+        self.signed_check.toggled.connect(
+            lambda on: settings.save_settings({"require_signed_updates": bool(on)})
+        )
         folders = QHBoxLayout()
         data_btn = QPushButton("Open data folder")
         data_btn.clicked.connect(lambda: winapi.open_path(paths.home()))
@@ -160,6 +168,7 @@ class ScheduleTab(QWidget):
         folders.addStretch(1)
         app_box.addWidget(self.startup_check)
         app_box.addWidget(self.updates_check)
+        app_box.addWidget(self.signed_check)
         app_box.addLayout(folders)
 
         layout = QVBoxLayout(self)

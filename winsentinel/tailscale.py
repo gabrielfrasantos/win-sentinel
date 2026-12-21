@@ -1,8 +1,9 @@
 """Tailscale state through its own CLI (``tailscale status --json``, ``lock status --json``).
 
-The app runs elevated, so the CLI is never taken blindly from PATH (a user-writable
-folder there could plant a ``tailscale.exe``): the Program Files install comes first, and
-a copy found on PATH is used only if it carries a valid signature from Tailscale.
+The app runs elevated, so the CLI is never taken blindly from PATH or %ProgramFiles%
+(both can be set by the user): the Program Files install (``winapi.known_folder``)
+comes first, and a copy found on PATH is used only if it carries a valid signature
+from Tailscale.
 A missing CLI is "not installed", not an error.
 """
 
@@ -11,7 +12,6 @@ from __future__ import annotations
 import json
 import logging
 import ntpath
-import os
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -37,17 +37,20 @@ def _is_file(path: str) -> bool:
     return Path(path).is_file()
 
 
+def _program_files() -> str:
+    return str(winapi.known_folder("ProgramFiles"))
+
+
 def find_cli(
     which: Callable[[str], str | None] = shutil.which,
     verify: Callable[[str], tuple[str, str]] = _verify,
     is_file: Callable[[str], bool] = _is_file,
+    program_files: Callable[[], str] = _program_files,
 ) -> str | None:
-    """The tailscale CLI: %ProgramFiles%\\Tailscale first, then PATH if signed by Tailscale."""
-    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432")):
-        if base:
-            candidate = ntpath.join(base, "Tailscale", "tailscale.exe")
-            if is_file(candidate):
-                return candidate
+    """The tailscale CLI: Program Files\\Tailscale first, then PATH if signed by Tailscale."""
+    candidate = ntpath.join(program_files(), "Tailscale", "tailscale.exe")
+    if is_file(candidate):
+        return candidate
     found = which("tailscale")
     if not found:
         return None

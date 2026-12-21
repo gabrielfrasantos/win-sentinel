@@ -108,7 +108,7 @@ def test_update_flow_waits_for_running_job(window, qapp, monkeypatch, tmp_path):
     from winsentinel import updater
 
     launched = []
-    monkeypatch.setattr(updater, "launch_installer", launched.append)
+    monkeypatch.setattr(updater, "launch_installer", lambda path, **kw: launched.append(path))
     monkeypatch.setattr(window_module.QApplication, "quit", lambda: launched.append("quit"))
     installer = tmp_path / "win-sentinel-9.9.9-windows-setup.exe"
     window.controller.start("Slow job", lambda ctx: ctx.wait(0.3), lambda r, e: None)
@@ -121,11 +121,13 @@ def test_update_flow_waits_for_running_job(window, qapp, monkeypatch, tmp_path):
     assert launched == [installer, "quit"]
 
 
-def test_update_dialog_offers_install_only_when_installable(qapp):
-    from PySide6.QtWidgets import QDialogButtonBox
+def test_update_dialog_offers_install_only_when_installable(qapp, monkeypatch):
+    from PySide6.QtWidgets import QDialogButtonBox, QLabel
 
-    from winsentinel import updater
+    from winsentinel import settings, updater
     from winsentinel.gui.update import UpdateDialog
+
+    monkeypatch.setattr(updater, "PINNED_SIGNERS", (updater.PinnedSigner("Signer", "aa" * 32),))
 
     release = updater.Release(
         "9.9.9", "https://x", "notes", "a.exe", "https://x/a.exe", 10, "f" * 64
@@ -137,6 +139,15 @@ def test_update_dialog_offers_install_only_when_installable(qapp):
 
     assert "Install now" in labels(True)
     assert "Install now" not in labels(False) and "Release page" in labels(False)
+
+    # No signer pinned: a signed installer is required, so no Install now, and a message
+    monkeypatch.setattr(updater, "PINNED_SIGNERS", ())
+    dialog = UpdateDialog(release, True)
+    texts = [w.text() for w in dialog.findChildren(QLabel)]
+    assert any("Updates require a signed installer" in t for t in texts)
+    assert "Install now" not in labels(True) and "Release page" in labels(True)
+    settings.save_settings({"require_signed_updates": False})
+    assert "Install now" in labels(True)
 
 
 def test_email_dialog_saves(qapp, monkeypatch):

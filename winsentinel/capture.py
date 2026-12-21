@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as dt
 import ipaddress
 import logging
+import re
 import socket
 import struct
 import time
@@ -147,14 +148,12 @@ def pcap_record(data: bytes, when: float) -> bytes:
     return struct.pack("<IIII", seconds, micros, len(data), len(data)) + data
 
 
+CAPTURE_NAME = re.compile(r"capture-\d{8}-\d{6}\.pcap")
+
+
 def _prune(folder: Path) -> None:
     cutoff = time.time() - RETENTION.total_seconds()
-    for old in folder.glob("capture-*.pcap"):
-        try:
-            if old.stat().st_mtime < cutoff:
-                old.unlink()
-        except OSError as e:
-            logger.debug("Could not prune %s: %s", old, e)
+    paths.prune(folder, CAPTURE_NAME, lambda e: e.stat(follow_symlinks=False).st_mtime < cutoff)
 
 
 def _open_socket(local_ip: str) -> socket.socket:
@@ -215,7 +214,7 @@ def capture(seconds: int, local_ip: str, ctx: Context) -> CaptureSummary:
         return CaptureSummary(seconds, error=f"packet capture unavailable: {e}")
     ctx.progress(f"Capturing network traffic for {seconds} s...", 0.0)
     try:
-        with pcap.open("wb") as out:
+        with paths.create_binary(pcap) as out:
             out.write(pcap_header())
             _record(sock, seconds, tally, out, ctx)
     except OSError as e:

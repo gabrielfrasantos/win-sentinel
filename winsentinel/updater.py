@@ -2,9 +2,18 @@
 
 ``latest_release()`` reads the newest release; when it is newer, the GUI asks first,
 then ``download()`` fetches the Windows installer and checks its SHA-256 against the
-digest GitHub publishes for the asset (or the ``.sha256`` file attached next to it).
-A file that doesn't match is deleted, never run. ``launch_installer()`` starts the
-installer silently; it closes this app, replaces the files and starts it again.
+digest GitHub publishes for the asset (or the ``.sha256`` file attached next to it),
+then its Authenticode signature against ``PINNED_SIGNERS``. A file that fails either
+check is deleted, never run. ``launch_installer()`` checks the signature again and
+starts the installer silently; it closes this app, replaces the files and starts it again.
+
+The app runs elevated, so the installer is downloaded to the ProgramData updates folder,
+which only SYSTEM and Administrators can write (``winapi.secure_folder``), never to the
+user-writable ``%APPDATA%``: a standard user could otherwise swap the
+verified file before it is launched.
+
+Until a signing certificate is pinned, ``require_signed_updates`` (on by default) turns
+in-app installs off with ``UNSIGNED_MESSAGE``.
 """
 
 from __future__ import annotations
@@ -20,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from winsentinel import APP_NAME, REPO, __version__, paths, winapi
+from winsentinel import APP_NAME, REPO, __version__, authenticode, winapi
 from winsentinel.report import Cancelled
 
 logger = logging.getLogger(__name__)
@@ -33,8 +42,82 @@ CHUNK = 64 * 1024
 _urlopen: Callable[..., Any] = urllib.request.urlopen
 
 
+@dataclass(frozen=True)
+class PinnedSigner:
+    """A trusted installer signer: the signing certificate's display name (its CN) and
+    the SHA-256 thumbprint of a certificate in its chain. Short-lived leaf certificates
+    (Azure Trusted Signing renews them every few days) are pinned through their issuing
+    CA's thumbprint plus the leaf subject."""
+
+    subject: str
+    thumbprint: str
+
+
+# Empty until the project has a code-signing certificate; see README "Signed updates".
+PINNED_SIGNERS: tuple[PinnedSigner, ...] = ()
+
+UNSIGNED_MESSAGE = (
+    "Updates require a signed installer, and this version has no signing certificate "
+    "pinned yet, so it can't install updates itself. Download the new version from the "
+    'release page, or turn off "Require a signed installer" in Settings to install '
+    "with the SHA-256 check alone."
+)
+
+Verifier = Callable[[str], authenticode.Signature]
+
+
 class UpdateError(RuntimeError):
     """The update could not be downloaded or failed verification."""
+
+
+def signer_trusted(sig: authenticode.Signature, pins: tuple[PinnedSigner, ...]) -> bool:
+    """A valid signature whose leaf subject and some chain thumbprint match one pin."""
+    if sig.status != authenticode.SIGNED:
+        return False
+    chain = {t.lower() for t in sig.thumbprints}
+    return any(
+        sig.subject == pin.subject and pin.thumbprint.lower().replace(":", "") in chain
+        for pin in pins
+    )
+
+
+def can_install(require_signed: bool, pins: tuple[PinnedSigner, ...] | None = None) -> bool:
+    """Whether in-app install is possible under the signing policy."""
+    return not require_signed or bool(PINNED_SIGNERS if pins is None else pins)
+
+
+def updates_dir() -> Path:
+    """``%ProgramData%\\win-sentinel\\updates``, both levels owned by Administrators and
+    writable only by SYSTEM and Administrators. Raises OSError."""
+    base = winapi.known_folder("ProgramData") / APP_NAME
+    winapi.secure_folder(base)
+    folder = base / "updates"
+    winapi.secure_folder(folder)
+    return folder
+
+
+def check_signature(
+    installer: Path,
+    require_signed: bool,
+    pins: tuple[PinnedSigner, ...] | None = None,
+    verify: Verifier | None = None,
+) -> None:
+    """Raise UpdateError (after deleting the file) unless the policy is met."""
+    if not require_signed:
+        logger.warning("Signed installers not required: %s checked by SHA-256 only", installer)
+        return
+    pins = PINNED_SIGNERS if pins is None else pins
+    sig = (verify or authenticode.signature)(str(installer))
+    if signer_trusted(sig, pins):
+        logger.info("%s is signed by %s (pinned)", installer.name, sig.subject)
+        return
+    installer.unlink(missing_ok=True)
+    if sig.status != authenticode.SIGNED:
+        raise UpdateError(f"the installer's signature is {sig.status}; it was deleted")
+    raise UpdateError(
+        f"the installer is signed by {sig.subject or 'an unknown signer'}, "
+        "not by a pinned signer; it was deleted"
+    )
 
 
 @dataclass(frozen=True)
@@ -123,14 +206,21 @@ def download(
     stop: threading.Event | None = None,
     dest: Path | None = None,
     timeout: float = 30,
+    require_signed: bool = True,
+    pins: tuple[PinnedSigner, ...] | None = None,
+    verify: Verifier | None = None,
 ) -> Path:
     """Download and verify the installer; returns its path. Raises UpdateError,
-    Cancelled (stop set) or OSError."""
+    Cancelled (stop set) or OSError. The file is deleted unless every check passes."""
     if not release.installer_url:
         raise UpdateError("the release has no Windows installer")
+    if not can_install(require_signed, pins):
+        raise UpdateError(UNSIGNED_MESSAGE)
+    if not INSTALLER_NAME.match(release.installer_name):
+        raise UpdateError("unexpected installer name")
     expected = expected_sha256(release, timeout)
-    folder = dest or paths.updates_dir()
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = dest or updates_dir()
+    clean_downloads(folder=folder)
     final = folder / release.installer_name
     part = final.with_name(final.name + ".part")
     digest = hashlib.sha256()
@@ -140,7 +230,8 @@ def download(
             _request(release.installer_url, "application/octet-stream"), timeout=timeout
         ) as resp:
             total = int(resp.headers.get("Content-Length") or release.size or 0)
-            with part.open("wb") as out:
+            part.unlink(missing_ok=True)
+            with part.open("xb") as out:
                 while chunk := resp.read(CHUNK):
                     if stop is not None and stop.is_set():
                         raise Cancelled
@@ -157,12 +248,17 @@ def download(
         part.replace(final)
     finally:
         part.unlink(missing_ok=True)
+    try:
+        check_signature(final, require_signed, pins, verify)
+    except BaseException:
+        final.unlink(missing_ok=True)
+        raise
     logger.info("Downloaded %s (%d bytes, SHA-256 verified)", final.name, done)
     return final
 
 
 def install_command(installer: Path) -> list[str]:
-    log = paths.updates_dir() / "install.log"
+    log = installer.parent / "install.log"
     return [
         str(installer),
         "/SILENT",
@@ -174,13 +270,35 @@ def install_command(installer: Path) -> list[str]:
     ]
 
 
-def launch_installer(installer: Path) -> None:
-    """Start the installer detached; the caller should quit right after."""
+def launch_installer(
+    installer: Path,
+    require_signed: bool = True,
+    pins: tuple[PinnedSigner, ...] | None = None,
+    verify: Verifier | None = None,
+) -> None:
+    """Check the signature again, then start the installer detached; the caller should
+    quit right after. Raises UpdateError (file deleted) or OSError."""
+    check_signature(installer, require_signed, pins, verify)
     logger.info("Starting the installer: %s", installer.name)
     winapi.spawn_detached(install_command(installer))
 
 
-def clean_downloads(keep: Path | None = None) -> None:
-    for old in paths.updates_dir().glob(f"{APP_NAME}-*-windows-setup.exe*"):
-        if keep is None or old != keep:
-            old.unlink(missing_ok=True)
+def clean_downloads(keep: Path | None = None, folder: Path | None = None) -> None:
+    """Delete earlier installers and partial downloads: files with the installer's name
+    only (a file link is unlinked, never followed; folders are left alone)."""
+    folder = folder or updates_dir()
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return
+    for old in entries:
+        if keep is not None and old == keep:
+            continue
+        if not old.name.startswith(f"{APP_NAME}-") or "-windows-setup.exe" not in old.name:
+            continue
+        if old.is_dir():
+            continue
+        try:
+            old.unlink()
+        except OSError as e:
+            logger.debug("Could not delete %s: %s", old, e)

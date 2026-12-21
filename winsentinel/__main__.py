@@ -16,7 +16,7 @@ import argparse
 import sys
 from typing import Any
 
-from winsentinel import __version__, cleanup, jobs, paths, settings, temperature
+from winsentinel import __version__, cleanup, jobs, paths, settings, temperature, winapi
 from winsentinel.report import ERROR, OK, Context, Report, human_size, table
 
 
@@ -44,6 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--email", action="store_true", help="email the report per the policy")
     args = parser.parse_args(argv)
 
+    winapi.scrub_for_app()  # scrub_environment() before anything starts a program
     paths.setup_logging()
     s = settings.load_settings()
     if args.job == "analyze":
