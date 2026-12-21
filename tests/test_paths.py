@@ -149,3 +149,15 @@ def test_temperature_prune_keeps_other_csv_files(home):
     other = old(folder / "temp_backup.csv")
     temperature.prune_logs(dt.datetime(2026, 1, 1))
     assert sorted(p.name for p in folder.iterdir()) == [other.name]
+
+
+def test_report_file_names_carry_the_computer_name(home, monkeypatch):
+    when = dt.datetime(2026, 12, 21, 9, 30)
+    r = report.Report("security", "Security", "body", report.OK, created=when)
+    assert report.report_name(r, "HOSTPC") == "20261221-093000-HOSTPC-security.txt"
+    assert report.report_name(r, "my pc/../x") == "20261221-093000-my_pc_x-security.txt"
+    monkeypatch.setattr(report.winapi, "computer_name", lambda: "LAPTOP")
+    saved = report.save_report(r)
+    assert saved.name == "20261221-093000-LAPTOP-security.txt"
+    assert report.REPORT_NAME.fullmatch(saved.name)
+    assert report.REPORT_NAME.fullmatch("20250101-120000-security.txt")  # older name, still pruned

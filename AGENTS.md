@@ -78,6 +78,7 @@ scripts/generate_icon.py — assets/icon.ico + icon.png from desktop.render_icon
 ## Data
 
 - `settings.json` keys are validated one by one (`_VALID`); add a validator with every new key. `save_settings()` updates only the keys it is given.
+- `role` (host / client / standalone, default standalone) adds `rules.role_checks()`; every other rule runs whatever the role. Scheduled and manual scans pass the saved role. Emails end with `- COMPUTER (role)`; report files are `YYYYMMDD-HHMMSS-COMPUTER-job.txt`.
 - The email password lives only in Windows Credential Manager. Never log it or write it to a file.
 - `state.json` holds `last_run`, `schedule_since`, `known_devices`, `known_tailnet_peers`, `known_group_members` (group SID -> member SID).
 

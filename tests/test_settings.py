@@ -102,3 +102,13 @@ def test_job_times_round_trip():
     last, since = settings.job_times("security")
     assert last == when and since == when - dt.timedelta(days=1)
     assert settings.job_times("clean") == (None, None)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [("host", "host"), ("client", "client"), ("server", "standalone"), (1, "standalone")],
+)
+def test_role_setting(value, expected):
+    assert DEFAULTS["role"] == "standalone"
+    settings.save_settings({"role": value})
+    assert settings.load_settings()["role"] == expected

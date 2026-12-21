@@ -90,3 +90,18 @@ def test_send_report_never_raises(monkeypatch):
 
     monkeypatch.setattr(emailer, "send", boom)
     emailer.send_report(Report("x", "s", "b", "alert"), "always")
+
+
+def test_host_and_client_reports_differ_by_subject_alone(monkeypatch):
+    report = Report("security", "Security scan: 1 warning", "b", "notice")
+    host = emailer.subject(report, "host", computer="HOSTPC")
+    client = emailer.subject(report, "client", computer="LAPTOP")
+    assert host == "Security scan: 1 warning - HOSTPC (host)"
+    assert client == "Security scan: 1 warning - LAPTOP (client)"
+    assert emailer.subject(report, "standalone", computer="PC") == "Security scan: 1 warning - PC"
+
+    sent = []
+    monkeypatch.setattr(emailer.winapi, "computer_name", lambda: "HOSTPC")
+    monkeypatch.setattr(emailer, "send", lambda subject, body: sent.append(subject))
+    emailer.send_report(report, "always", "host")
+    assert sent == [host]

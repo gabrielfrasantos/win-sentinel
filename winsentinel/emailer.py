@@ -123,11 +123,19 @@ def wants_email(report: Report, when: str) -> bool:
     return True
 
 
-def send_report(report: Report, when: str) -> None:
+def subject(report: Report, role: str = "", computer: str | None = None) -> str:
+    """The report's subject plus the computer name (and its role, unless standalone), so
+    reports from the host and the client can be told apart in the inbox."""
+    name = computer if computer is not None else winapi.computer_name()
+    tag = f" ({role})" if role and role != "standalone" else ""
+    return f"{report.subject} - {name}{tag}"
+
+
+def send_report(report: Report, when: str, role: str = "") -> None:
     """Email a report if the policy wants it; SMTP failures are logged, never raised."""
     if not wants_email(report, when):
         return
     try:
-        send(f"{report.subject} - {winapi.computer_name()}", report.text())
+        send(subject(report, role), report.text())
     except Exception as e:
         logger.error("Email FAILED: %s", e)

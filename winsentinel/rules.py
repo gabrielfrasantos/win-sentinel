@@ -1273,7 +1273,57 @@ def captured(scan: SecurityScan) -> list[Finding]:
     return out
 
 
-def evaluate(scan: SecurityScan, own_pid: int = 0) -> list[Finding]:
+def role_checks(info: SystemInfo, role: str) -> list[Finding]:
+    """Checks a machine's role adds (the other checks run whatever the role).
+
+    client: connects out with Remote Desktop, so it shouldn't accept sessions itself and
+    needs Tailscale up to reach the host. host: is meant to accept Remote Desktop."""
+    rdp_known = "fDenyTSConnections" in (info.registry.get("rdp") or {})
+    out: list[Finding] = []
+    if role == "client":
+        if rdp_known and rdp_enabled(info):
+            out.append(
+                Finding(
+                    WARNING,
+                    "Remote access",
+                    "Remote Desktop is on, on a PC set up as the client",
+                    "this PC only connects to the host; turn off Settings › System › "
+                    "Remote Desktop so nobody can connect to it",
+                    "role-client:rdp-enabled",
+                )
+            )
+        t = info.tailscale
+        if t is not None:
+            backend = str(t.get("backend") or "")
+            if not t.get("installed") or backend != ts.RUNNING:
+                state = "missing" if not t.get("installed") else backend.lower() or "unknown"
+                out.append(
+                    Finding(
+                        WARNING,
+                        "Remote access",
+                        "Tailscale is not installed"
+                        if state == "missing"
+                        else f"Tailscale is not running (state: {backend or 'unknown'})",
+                        "the client reaches the host's Remote Desktop over Tailscale only; "
+                        "install or start Tailscale and sign in",
+                        f"role-client:tailscale:{state}",
+                    )
+                )
+    elif role == "host" and rdp_known and not rdp_enabled(info):
+        out.append(
+            Finding(
+                INFO,
+                "Remote access",
+                "Remote Desktop is off, on a PC set up as the host",
+                "the client can't connect until Remote Desktop is turned on (Settings › "
+                "System › Remote Desktop)",
+                "role-host:rdp-off",
+            )
+        )
+    return out
+
+
+def evaluate(scan: SecurityScan, own_pid: int = 0, role: str = "standalone") -> list[Finding]:
     """Every rule's findings, one per key (the most severe), most severe first."""
     procs = {p.pid: p for p in scan.processes}
     found = [
@@ -1294,6 +1344,7 @@ def evaluate(scan: SecurityScan, own_pid: int = 0) -> list[Finding]:
         *logons(scan.info),
         *lockout(scan.info),
         *tailscale(scan.info),
+        *role_checks(scan.info, role),
         *tailnet_peers(scan),
         *task_privilege(scan.info),
         *task_runlevel(scan.info),

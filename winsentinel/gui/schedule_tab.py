@@ -37,6 +37,13 @@ EMAIL_WHEN = (
 )
 
 
+ROLE_LABELS = (
+    ("standalone", "Standalone PC (no Remote Desktop role)"),
+    ("host", "Remote Desktop host (accepts sessions over Tailscale)"),
+    ("client", "Remote Desktop client (connects to the host)"),
+)
+
+
 class _JobRow:
     def __init__(self, tab: ScheduleTab, job: str, schedule: Schedule) -> None:
         self.job = job
@@ -169,6 +176,18 @@ class ScheduleTab(QWidget):
         app_box.addWidget(self.startup_check)
         app_box.addWidget(self.updates_check)
         app_box.addWidget(self.signed_check)
+        role_row = QHBoxLayout()
+        role_row.addWidget(QLabel("This PC is the:"))
+        self.role = QComboBox()
+        for value, label in ROLE_LABELS:
+            self.role.addItem(label, value)
+        self.role.setCurrentIndex(self.role.findData(s["role"]))
+        self.role.currentIndexChanged.connect(
+            lambda _: settings.save_settings({"role": self.role.currentData()})
+        )
+        role_row.addWidget(self.role)
+        role_row.addStretch(1)
+        app_box.addLayout(role_row)
         app_box.addLayout(folders)
 
         layout = QVBoxLayout(self)
