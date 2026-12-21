@@ -535,3 +535,176 @@ def test_tasks_collector_reads_the_principal(monkeypatch):
             "run_level": 1,
         }
     ]
+
+
+# --- Baseline hardening collectors -------------------------------------------------
+
+
+FILETIME_2026_01_14 = format(
+    int((dt.datetime(2026, 1, 14, 3, 0) - dt.datetime(1601, 1, 1)).total_seconds()) * 10_000_000,
+    "x",
+)
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("12/10/2026", dt.datetime(2026, 12, 10, tzinfo=dt.UTC)),
+        ("2026-12-10", dt.datetime(2026, 12, 10, tzinfo=dt.UTC)),
+        (FILETIME_2026_01_14, dt.datetime(2026, 1, 14, 3, 0, tzinfo=dt.UTC)),
+        ("", None),
+        ("not a date", None),
+    ],
+)
+def test_parse_hotfix_date(text, expected):
+    assert security.parse_hotfix_date(text) == expected
+
+
+def test_newest_update_prefers_successful_installs():
+    now = dt.datetime(2026, 12, 21, tzinfo=dt.UTC)
+    history = [
+        {"date": dt.datetime(2026, 12, 18, tzinfo=dt.UTC), "operation": 1, "result": 4},
+        {"date": dt.datetime(2026, 12, 19, tzinfo=dt.UTC), "operation": 2, "result": 2},
+        {"date": dt.datetime(2026, 11, 1, tzinfo=dt.UTC), "operation": 1, "result": 2},
+        {"date": dt.datetime(2026, 11, 3), "operation": 1, "result": 3},
+    ]
+    assert security.newest_update(history, [], now) == {
+        "last": "2026-11-03",
+        "days": 48,
+        "source": "Windows Update history",
+    }
+    hotfixes = [{"installed": "10/1/2026"}, {"installed": ""}, {"installed": "9/1/2026"}]
+    found = security.newest_update([], hotfixes, now)
+    assert found == {"last": "2026-10-01", "days": 81, "source": "installed hotfixes"}
+    assert security.newest_update([], [{"installed": ""}], now) is None
+
+
+def test_hardening_collectors(monkeypatch):
+    def query(wql, namespace=r"root\cimv2"):
+        if "IsTamperProtected" in wql:
+            return [{"IsTamperProtected": False}]
+        if "MSFT_NetConnectionProfile" in wql:
+            return [
+                {
+                    "Name": "HomeWiFi",
+                    "InterfaceAlias": "Wi-Fi",
+                    "InterfaceIndex": 7,
+                    "NetworkCategory": 1,
+                }
+            ]
+        if "Win32_EncryptableVolume" in wql:
+            assert namespace == security.BITLOCKER_NS
+            return [
+                {"DriveLetter": "C:", "ProtectionStatus": 0},
+                {"DriveLetter": "D:", "ProtectionStatus": 1},
+            ]
+        if "MSFT_SmbServerConfiguration" in wql:
+            return [{"EnableSMB1Protocol": True}]
+        raise AssertionError(wql)
+
+    monkeypatch.setattr(security.wmi, "query", query)
+    monkeypatch.setenv("SystemDrive", "C:")
+    assert security._tamper() == [False]
+    assert security._net_profiles() == [
+        {"name": "HomeWiFi", "interface": 7, "alias": "Wi-Fi", "category": "Private"}
+    ]
+    assert security._bitlocker() == [
+        {"drive": "C:", "protection": "off", "system": True},
+        {"drive": "D:", "protection": "on", "system": False},
+    ]
+    assert security._smb1() == [True]
+
+
+def test_guest_and_update_collectors(monkeypatch):
+    import sys
+    import types
+
+    users = [
+        {"name": "Administrator", "user_id": 500, "flags": 0x203},
+        {"name": "Gast", "user_id": 501, "flags": 0x201},
+    ]
+    monkeypatch.setitem(
+        sys.modules,
+        "win32net",
+        types.SimpleNamespace(NetUserEnum=lambda s, level, f, resume: (users, 2, 0)),
+    )
+    assert security._guest() == [{"name": "Gast", "enabled": True}]
+
+    entry = types.SimpleNamespace(
+        Date=dt.datetime.now(dt.UTC) - dt.timedelta(days=40), Operation=1, ResultCode=2
+    )
+    entries = types.SimpleNamespace(Count=1, Item=lambda i: entry)
+    searcher = types.SimpleNamespace(
+        GetTotalHistoryCount=lambda: 1, QueryHistory=lambda start, n: entries
+    )
+    session = types.SimpleNamespace(CreateUpdateSearcher=lambda: searcher)
+    monkeypatch.setattr(security.wmi, "dispatch", lambda progid: session)
+    [found] = security._updates()
+    assert found["days"] == 40 and found["source"] == "Windows Update history"
+
+
+def test_missing_wmi_classes_are_errors_not_findings(monkeypatch):
+    def missing():
+        raise security.wmi.WmiError(
+            r"root\CIMV2\Security\MicrosoftVolumeEncryption: Invalid namespace"
+        )
+
+    monkeypatch.setattr(
+        security,
+        "COLLECTORS",
+        tuple(
+            (name, missing)
+            for name in (
+                "bitlocker",
+                "smb1",
+                "tamper",
+                "net_profiles",
+                "updates",
+                "guest",
+                "rdp_users",
+            )
+        ),
+    )
+    info, errors = security.collect_system(Context())
+    assert len(errors) == 7 and errors[0].startswith("bitlocker: ")
+    assert info.bitlocker == [] and info.smb1 is None and info.tamper_protected is None
+    assert info.updates is None and info.guest is None and info.rdp_users is None
+    scan = SecurityScan(info=info, devices=[security.Device("192.168.1.37", "DA-11-22-33-44-55")])
+    from winsentinel import rules
+
+    assert rules.evaluate(scan) == []
+
+
+def test_group_changes_baseline_then_new():
+    now = dt.datetime(2026, 12, 21, 9, 0)
+    me = {"name": "HOST\\gabriel", "sid": "S-1-5-21-1-2-3-1001"}
+    info = SystemInfo(admins=[me], rdp_users=[])
+    new, known = security.group_changes(info, None, now)
+    assert new == [] and set(known) == {"S-1-5-32-544", "S-1-5-32-555"}
+
+    helper = {"name": "HOST\\helper", "sid": "S-1-5-21-1-2-3-1005"}
+    info = SystemInfo(admins=[me, helper], rdp_users=[helper])
+    new, known = security.group_changes(info, known, now)
+    assert [(m["group"], m["sid"]) for m in new] == [
+        ("S-1-5-32-544", helper["sid"]),
+        ("S-1-5-32-555", helper["sid"]),
+    ]
+    new, again = security.group_changes(SystemInfo(admins=None, rdp_users=[helper]), known, now)
+    assert new == [] and again["S-1-5-32-544"] == known["S-1-5-32-544"]
+
+
+def test_scan_records_group_members(monkeypatch):
+    monkeypatch.setattr(security.winapi, "WINDOWS", True)
+    monkeypatch.setattr(security, "sample_processes", lambda ctx: [])
+    monkeypatch.setattr(security, "network_connections", lambda procs: ([], []))
+    monkeypatch.setattr(security, "read_registry", lambda: {})
+    monkeypatch.setattr(security, "read_hosts_file", lambda: ([], 0))
+    monkeypatch.setattr(security, "services", lambda: [])
+    me = {"name": "HOST\\gabriel", "sid": "S-1-5-21-1-2-3-1001"}
+    state = {"info": SystemInfo(admins=[me], rdp_users=[])}
+    monkeypatch.setattr(security, "collect_system", lambda ctx: (state["info"], []))
+    assert security.scan(Context(), lan_sweep=False).findings == []
+    assert "S-1-5-32-544" in settings.load_state()["known_group_members"]
+    state["info"] = SystemInfo(admins=[me, {"name": "HOST\\x", "sid": "S-1-5-21-9"}], rdp_users=[])
+    found = security.scan(Context(), lan_sweep=False).findings
+    assert [f.key for f in found] == ["group-member:S-1-5-32-544:S-1-5-21-9"]

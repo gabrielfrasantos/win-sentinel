@@ -124,3 +124,27 @@ def test_task_principals_and_permissions(tmp_path):
     mine.write_text("print('hi')")
     assert security.write_access(str(mine))[0]["owner"]
     assert isinstance(security.task_acls(tasks[:20]), dict)
+
+
+def _list_or_missing(collect):
+    try:
+        found = collect()
+    except wmi.WmiError:
+        return None
+    assert isinstance(found, list)
+    return found
+
+
+def test_hardening_collectors():
+    for collect in (security._tamper, security._smb1, security._bitlocker):
+        _list_or_missing(collect)
+    profiles = security._net_profiles()
+    assert all(p["category"] in ("Public", "Private", "Domain") for p in profiles)
+    [guest] = security._guest()
+    assert isinstance(guest["enabled"], bool)
+    updates = security._updates()
+    assert all(u["days"] >= 0 for u in updates)
+    assert security._rdp_users() is not None
+    registry = security.read_registry()
+    assert registry["uac"].get("EnableLUA") in (0, 1, None)
+    assert isinstance(registry["lsa"], dict)
