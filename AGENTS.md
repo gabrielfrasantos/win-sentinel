@@ -79,7 +79,7 @@ scripts/generate_icon.py — assets/icon.ico + icon.png from desktop.render_icon
 
 - `settings.json` keys are validated one by one (`_VALID`); add a validator with every new key. `save_settings()` updates only the keys it is given.
 - The email password lives only in Windows Credential Manager. Never log it or write it to a file.
-- `state.json` holds `last_run`, `schedule_since`, `known_devices`, `known_tailnet_peers`.
+- `state.json` holds `last_run`, `schedule_since`, `known_devices`, `known_tailnet_peers`, `known_group_members` (group SID -> member SID).
 
 ## Python and platform
 

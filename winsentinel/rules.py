@@ -19,7 +19,9 @@ from winsentinel import indicators as ind
 from winsentinel import tailscale as ts
 from winsentinel import winapi
 from winsentinel.security import (
+    ADMINISTRATORS_SID,
     CRITICAL,
+    GROUP_NAMES,
     INFO,
     SEVERITY_RANK,
     WARNING,
@@ -37,6 +39,7 @@ from winsentinel.security import (
 BUSY_CPU = 30.0
 BUSY_GPU = 50.0
 STALE_SIGNATURE_DAYS = 7
+STALE_UPDATES_DAYS = 30
 UNTRUSTED = ("unsigned", "invalid")
 IDLE_PROCESSES = {"system idle process", "idle", "system", "registry", "memory compression"}
 RDP_PORT = 3389
@@ -968,13 +971,17 @@ def _antivirus_on(state: int) -> bool:
     return bool(state & 0x1000)
 
 
-def defender(info: SystemInfo) -> list[Finding]:
-    out = []
-    others = [
+def _other_antivirus(info: SystemInfo) -> list[str]:
+    return [
         str(a.get("name"))
         for a in info.antivirus
         if _antivirus_on(int(a.get("state") or 0)) and "defender" not in str(a.get("name")).lower()
     ]
+
+
+def defender(info: SystemInfo) -> list[Finding]:
+    out = []
+    others = _other_antivirus(info)
     d = info.defender
     if d is None:
         if info.antivirus and not any(
@@ -1035,6 +1042,146 @@ def defender(info: SystemInfo) -> list[Finding]:
             )
         )
     return out
+
+
+def hardening(info: SystemInfo) -> list[Finding]:
+    """Baseline Windows settings: Tamper Protection, BitLocker, UAC, SMBv1, LSA protection,
+    Windows Update age and the Guest account. Each is skipped when its source had no data."""
+    out = []
+    d = info.defender
+    if (
+        info.tamper_protected is False
+        and d is not None
+        and d.get("antivirus")
+        and not _other_antivirus(info)
+    ):
+        out.append(
+            Finding(
+                WARNING,
+                "Antivirus",
+                "Defender Tamper Protection is off",
+                "malware running as administrator can switch Defender off; turn on Tamper "
+                "Protection in Windows Security > Virus & threat protection settings",
+                "defender-tamper-off",
+            )
+        )
+    for v in info.bitlocker:
+        if v.get("system") and v.get("protection") == "off":
+            drive = str(v.get("drive") or "")
+            out.append(
+                Finding(
+                    WARNING,
+                    "Encryption",
+                    f"BitLocker is off on the system drive {drive}",
+                    "anyone who takes the disk (or boots another system) can read everything "
+                    "on it, saved passwords and API keys included",
+                    f"bitlocker-off:{drive.lower()}",
+                )
+            )
+    uac = (info.registry.get("uac") or {}).get("EnableLUA")
+    if uac == 0:
+        out.append(
+            Finding(
+                CRITICAL,
+                "Hardening",
+                "User Account Control is off",
+                "every program you start runs as administrator without asking (EnableLUA = 0); "
+                "malware sometimes does this. Turn UAC back on and restart",
+                "uac-off",
+            )
+        )
+    if info.smb1:
+        out.append(
+            Finding(
+                WARNING,
+                "Network",
+                "SMBv1 file sharing is on",
+                "the protocol WannaCry spread through; turn off 'SMB 1.0/CIFS File Sharing "
+                "Support' in Windows Features",
+                "smb1-on",
+            )
+        )
+    lsa = info.registry.get("lsa")
+    if isinstance(lsa, dict) and lsa.get("RunAsPPL") not in (1, 2):
+        out.append(
+            Finding(
+                INFO,
+                "Hardening",
+                "LSA protection is off",
+                "turning on Local Security Authority protection (Windows Security > Device "
+                "security > Core isolation) makes stealing sign-in secrets from memory harder",
+                "lsa-protection-off",
+            )
+        )
+    u = info.updates
+    if u is not None and int(u.get("days") or 0) >= STALE_UPDATES_DAYS:
+        out.append(
+            Finding(
+                WARNING,
+                "Hardening",
+                f"No Windows update installed for {u.get('days')} days",
+                f"last on {u.get('last')} ({u.get('source')}); run Windows Update",
+                "updates-stale",
+            )
+        )
+    g = info.guest
+    if g is not None and g.get("enabled"):
+        out.append(
+            Finding(
+                WARNING,
+                "Accounts",
+                f"The Guest account is enabled ({g.get('name') or 'Guest'})",
+                "anyone can sign in to it without a password; disable it",
+                "guest-enabled",
+            )
+        )
+    return out
+
+
+def network_profile(scan: SecurityScan) -> list[Finding]:
+    """A Private profile on a network other people's devices share: Public is safer
+    (no discovery, stricter firewall)."""
+    others = [d for d in scan.devices if not d.router]
+    if not others:
+        return []
+    interface = scan.info.route.get("interface") if scan.info.route else None
+    out = []
+    for p in scan.info.net_profiles:
+        if p.get("category") != "Private":
+            continue
+        if interface is not None and p.get("interface") not in (None, interface):
+            continue
+        name = str(p.get("name") or p.get("alias") or "network")
+        out.append(
+            Finding(
+                INFO,
+                "Network",
+                f"This PC trusts the network '{name}' (Private profile)",
+                f"{len(others)} other device(s) share it; set it to Public in Settings > "
+                "Network & internet so they can't discover this PC or its shares",
+                f"network-private:{name.lower()}",
+            )
+        )
+    return out
+
+
+def group_members(scan: SecurityScan) -> list[Finding]:
+    return [
+        Finding(
+            WARNING,
+            "Accounts",
+            f"New member of {GROUP_NAMES.get(m['group'], m['group'])}: {m['name'] or m['sid']}",
+            f"{m['sid']}; "
+            + (
+                "it can do anything on this PC"
+                if m["group"] == ADMINISTRATORS_SID
+                else "it can sign in by Remote Desktop"
+            )
+            + ". Remove it if you didn't add it",
+            f"group-member:{m['group']}:{m['sid']}",
+        )
+        for m in scan.new_members
+    ]
 
 
 def firewall(info: SystemInfo) -> list[Finding]:
@@ -1151,6 +1298,9 @@ def evaluate(scan: SecurityScan, own_pid: int = 0) -> list[Finding]:
         *task_privilege(scan.info),
         *task_runlevel(scan.info),
         *plaintext_secrets(scan.info),
+        *hardening(scan.info),
+        *network_profile(scan),
+        *group_members(scan),
         *defender(scan.info),
         *firewall(scan.info),
         *hosts_file(scan.info),

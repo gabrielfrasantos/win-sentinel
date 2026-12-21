@@ -137,14 +137,19 @@ Findings are leads, not verdicts. Levels:
 - **critical**: very likely malicious. A known miner running or mining options on a
   command line, a connection to a mining pool, a program named like a Windows system
   program running from elsewhere, an encoded/downloading script that starts with
-  Windows, a changed Windows logon shell, a Defender detection that wasn't removed.
+  Windows, a changed Windows logon shell, a Defender detection that wasn't removed,
+  Remote Desktop reached outside Tailscale or forwarded by the router, an elevated
+  task running a file non-admins can change, User Account Control off.
 - **warning**: needs a look. A remote-access or tunnel tool running, someone connected
   by Remote Desktop/VNC, an unsigned program online from a temp or Downloads folder or
   using lots of CPU/GPU, a suspicious port, a system proxy, hosts-file redirects,
-  Defender exclusions or real-time protection off, a firewall profile off, a new
-  device on the network.
+  Defender exclusions, real-time or tamper protection off, a firewall profile off, a
+  new device on the network or the tailnet, Remote Desktop settings and sign-in
+  failures, plaintext secrets, missing BitLocker, SMBv1, stale updates, new
+  administrators, an enabled Guest account.
 - **info**: worth knowing. Unsigned programs that are online or start with Windows,
-  Remote Desktop enabled, hosts-file blocks.
+  Remote Desktop enabled and its sign-ins, hosts-file blocks, Tailnet Lock or LSA
+  protection off, a Private network profile on a shared network.
 
 The **first** scan records every device on the network as known; later scans report
 devices they haven't seen before. Phones and laptops often use a randomized MAC per
@@ -177,6 +182,23 @@ These checks assume Remote Desktop should only be reachable over
 | New device in your tailnet | warning | A Tailscale device not seen before; it can reach this PC. Remove it in the Tailscale admin console if you don't know it. The **first** scan with Tailscale running records every device as known. |
 | Tailnet Lock is off | info | With [Tailnet Lock](https://tailscale.com/kb/1226/tailnet-lock) a new device also needs a signature from one of your trusted devices. |
 
+### Baseline hardening
+
+| Finding | Level | What to do |
+|---|---|---|
+| Defender Tamper Protection is off | warning | Malware running as administrator can switch Defender off. Turn on *Tamper Protection* in Windows Security > Virus & threat protection settings. Not reported when another antivirus is active. |
+| This PC trusts the network '…' (Private profile) | info | The network carrying the default route is *Private* while other people's devices (anything besides the router) are on it. Set it to *Public* in Settings > Network & internet so they can't discover this PC or its shares. |
+| BitLocker is off on the system drive | warning | Anyone with the disk can read it, saved keys included. Turn on BitLocker (or *Device encryption* on Home). |
+| User Account Control is off | critical | `EnableLUA` is 0: every program runs as administrator without asking. Malware does this; turn UAC back on and restart. |
+| SMBv1 file sharing is on | warning | Turn off *SMB 1.0/CIFS File Sharing Support* in Windows Features. |
+| LSA protection is off | info | `RunAsPPL` isn't set. Turn on *Local Security Authority protection* (Windows Security > Device security > Core isolation). |
+| No Windows update installed for N days | warning | 30 days or more since the newest successful install in the Windows Update history (or, without history, the newest hotfix). Run Windows Update. |
+| New member of Administrators / Remote Desktop Users | warning | An account added to either group since the last scan. The **first** scan records the current members. Remove it if you didn't add it. |
+| The Guest account is enabled | warning | Disable it. |
+
+On an edition without a source (BitLocker on Windows Home, for example) the check
+reports nothing and the scan lists it under *Checks that could not run*.
+
 ### Scheduled tasks and plaintext secrets
 
 | Finding | Level | What to do |
@@ -208,7 +230,7 @@ junction, and prunes only files with its own names:
 | File | What |
 |---|---|
 | `settings.json` | everything the GUI saves (schedules, email account without the password, thresholds, trusted findings, secret scan folders) |
-| `state.json` | last runs, known network devices, known tailnet devices |
+| `state.json` | last runs, known network devices, known tailnet devices, known Administrators and Remote Desktop Users members |
 | `win-sentinel.log` | the log (rotated, 3 × 2 MB) |
 | `reports/` | one text report per run (180 days) |
 | `temperature/` | `temp_YYYYMMDD.csv` (30 days) |

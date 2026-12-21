@@ -163,3 +163,27 @@ def test_secure_folder(tmp_path):
     _winapi.CreateJunction(str(target), str(tmp_path / "junction"))
     with pytest.raises(OSError, match="link"):
         winapi.secure_folder(tmp_path / "junction")
+
+
+def _list_or_missing(collect):
+    try:
+        found = collect()
+    except wmi.WmiError:
+        return None
+    assert isinstance(found, list)
+    return found
+
+
+def test_hardening_collectors():
+    for collect in (security._tamper, security._smb1, security._bitlocker):
+        _list_or_missing(collect)
+    profiles = security._net_profiles()
+    assert all(p["category"] in ("Public", "Private", "Domain") for p in profiles)
+    [guest] = security._guest()
+    assert isinstance(guest["enabled"], bool)
+    updates = security._updates()
+    assert all(u["days"] >= 0 for u in updates)
+    assert security._rdp_users() is not None
+    registry = security.read_registry()
+    assert registry["uac"].get("EnableLUA") in (0, 1, None)
+    assert isinstance(registry["lsa"], dict)

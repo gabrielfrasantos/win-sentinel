@@ -3,13 +3,15 @@ how Defender is doing and which devices share the network, then hands it to
 ``rules.evaluate()`` for the findings.
 
 Sources: psutil (processes, connections, services, addresses), WMI (Defender,
-firewall profiles and Remote Desktop rules, DNS cache, GPU engines, ARP table, WMI event
-consumers), the Task Scheduler and UPnP NAT COM APIs, the Security event log, the
-account lockout policy, the registry (winreg), the Tailscale CLI and WinVerifyTrust for
-signatures. Nothing here changes the system (the LAN sweep only sends one empty UDP
-packet per address so the ARP table fills up). Each source is independent: one that
-fails is noted in ``SecurityScan.errors`` and the scan carries on; a source that isn't
-there (Tailscale not installed, UPnP off) is no data, not an error.
+firewall profiles and Remote Desktop rules, network profiles, BitLocker, SMB server,
+hotfixes, DNS cache, GPU engines, ARP table, WMI event consumers), the Task Scheduler,
+UPnP NAT and Windows Update COM APIs, the Security event log, local accounts and groups
+and the lockout policy (NetApi), the registry (winreg), the Tailscale CLI and
+WinVerifyTrust for signatures. Nothing here changes the system (the LAN sweep only
+sends one empty UDP packet per address so the ARP table fills up). Each source is
+independent: one that fails is noted in ``SecurityScan.errors`` and the scan carries
+on; a source that isn't there (Tailscale not installed, UPnP off) is no data, not an
+error.
 """
 
 from __future__ import annotations
@@ -159,6 +161,13 @@ class SystemInfo:
     tailscale: dict[str, Any] | None = None
     tailnet_lock: bool | None = None
     admins: list[dict[str, str]] | None = None
+    rdp_users: list[dict[str, str]] | None = None
+    tamper_protected: bool | None = None
+    net_profiles: list[dict[str, Any]] = field(default_factory=list)
+    bitlocker: list[dict[str, Any]] = field(default_factory=list)
+    smb1: bool | None = None
+    updates: dict[str, Any] | None = None
+    guest: dict[str, Any] | None = None
     task_acls: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     secrets: list[secrets.SecretHit] = field(default_factory=list)
 
@@ -182,6 +191,7 @@ class SecurityScan:
     autostarts: list[Autostart] = field(default_factory=list)
     devices: list[Device] = field(default_factory=list)
     peers: list[TailnetPeer] = field(default_factory=list)
+    new_members: list[dict[str, str]] = field(default_factory=list)
     info: SystemInfo = field(default_factory=SystemInfo)
     capture: capture.CaptureSummary | None = None
     errors: list[str] = field(default_factory=list)
@@ -304,17 +314,25 @@ def _tasks() -> list[dict[str, Any]]:
 
 
 ADMINISTRATORS_SID = "S-1-5-32-544"
+RDP_USERS_SID = "S-1-5-32-555"
+GROUP_NAMES = {ADMINISTRATORS_SID: "Administrators", RDP_USERS_SID: "Remote Desktop Users"}
 
 
 def _admins() -> list[dict[str, str]]:
-    """Members of the local Administrators group (name and SID), by its well-known SID
-    so a translated group name doesn't matter."""
+    return group_members(ADMINISTRATORS_SID)
+
+
+def _rdp_users() -> list[dict[str, str]]:
+    return group_members(RDP_USERS_SID)
+
+
+def group_members(group_sid: str) -> list[dict[str, str]]:
+    """Members of a local group (name and SID), found by its well-known SID so a
+    translated group name doesn't matter."""
     import win32net
     import win32security
 
-    group = win32security.LookupAccountSid(
-        None, win32security.ConvertStringSidToSid(ADMINISTRATORS_SID)
-    )[0]
+    group = win32security.LookupAccountSid(None, win32security.ConvertStringSidToSid(group_sid))[0]
     members: list[dict[str, str]] = []
     resume = 0
     while True:
@@ -799,6 +817,159 @@ def _tailnet_lock() -> list[bool | None]:
     return [tailscale.lock_enabled()]
 
 
+def _tamper() -> list[bool]:
+    rows = wmi.query("SELECT IsTamperProtected FROM MSFT_MpComputerStatus", DEFENDER_NS)
+    return [bool(r.get("IsTamperProtected")) for r in rows[:1]]
+
+
+NETWORK_CATEGORIES = {0: "Public", 1: "Private", 2: "Domain"}
+
+
+def _net_profiles() -> list[dict[str, Any]]:
+    rows = wmi.query(
+        "SELECT Name, InterfaceAlias, InterfaceIndex, NetworkCategory "
+        "FROM MSFT_NetConnectionProfile",
+        STANDARD_CIMV2,
+    )
+    return [
+        {
+            "name": str(r.get("Name") or ""),
+            "interface": r.get("InterfaceIndex"),
+            "alias": str(r.get("InterfaceAlias") or ""),
+            "category": NETWORK_CATEGORIES.get(int(r.get("NetworkCategory") or 0), "Public"),
+        }
+        for r in rows
+    ]
+
+
+BITLOCKER_NS = r"root\CIMV2\Security\MicrosoftVolumeEncryption"
+PROTECTION = {0: "off", 1: "on", 2: "unknown"}
+
+
+def _bitlocker() -> list[dict[str, Any]]:
+    """Encryptable volumes; the namespace is missing on editions without BitLocker."""
+    system_drive = str(winapi.windows_dir())[:2].upper()  # not %SystemDrive%: user-settable
+    rows = wmi.query(
+        "SELECT DriveLetter, ProtectionStatus FROM Win32_EncryptableVolume", BITLOCKER_NS
+    )
+    return [
+        {
+            "drive": str(r.get("DriveLetter") or "").upper(),
+            "protection": PROTECTION.get(int(r.get("ProtectionStatus") or 0), "unknown"),
+            "system": str(r.get("DriveLetter") or "").upper() == system_drive,
+        }
+        for r in rows
+    ]
+
+
+SMB_NS = r"root\Microsoft\Windows\SMB"
+
+
+def _smb1() -> list[bool]:
+    rows = wmi.query("SELECT EnableSMB1Protocol FROM MSFT_SmbServerConfiguration", SMB_NS)
+    return [bool(r.get("EnableSMB1Protocol")) for r in rows[:1]]
+
+
+UPDATE_HISTORY = 50
+WU_INSTALL = 1
+WU_SUCCEEDED = (2, 3)
+
+
+def _as_utc(value: Any) -> dt.datetime | None:
+    if not isinstance(value, dt.datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=dt.UTC)
+    return value.astimezone(dt.UTC)
+
+
+def parse_hotfix_date(text: str) -> dt.datetime | None:
+    """Win32_QuickFixEngineering.InstalledOn: usually M/D/YYYY, sometimes a hex FILETIME."""
+    text = text.strip()
+    if not text:
+        return None
+    if re.fullmatch(r"[0-9a-fA-F]{15,16}", text):
+        ticks = int(text, 16)
+        return dt.datetime(1601, 1, 1, tzinfo=dt.UTC) + dt.timedelta(microseconds=ticks // 10)
+    for fmt in ("%m/%d/%Y", "%Y-%m-%d", "%Y%m%d"):
+        try:
+            return dt.datetime.strptime(text, fmt).replace(tzinfo=dt.UTC)
+        except ValueError:
+            continue
+    return None
+
+
+def newest_update(
+    history: Iterable[dict[str, Any]], hotfixes: Iterable[dict[str, Any]], now: dt.datetime
+) -> dict[str, Any] | None:
+    """The newest successful install (Windows Update history first, hotfixes otherwise)
+    and how many days ago it was; None when neither source has a date."""
+    found = [
+        d
+        for h in history
+        if h.get("operation") == WU_INSTALL and h.get("result") in WU_SUCCEEDED
+        for d in [_as_utc(h.get("date"))]
+        if d is not None
+    ]
+    source = "Windows Update history"
+    if not found:
+        found = [
+            d for h in hotfixes for d in [parse_hotfix_date(str(h.get("installed") or ""))] if d
+        ]
+        source = "installed hotfixes"
+    if not found:
+        return None
+    last = max(found)
+    return {
+        "last": last.date().isoformat(),
+        "days": max(0, ((_as_utc(now) or now) - last).days),
+        "source": source,
+    }
+
+
+def _updates() -> list[dict[str, Any]]:
+    session = wmi.dispatch("Microsoft.Update.Session")
+    searcher = session.CreateUpdateSearcher()
+    history: list[dict[str, Any]] = []
+    count = int(searcher.GetTotalHistoryCount() or 0)
+    if count:
+        entries = searcher.QueryHistory(0, min(count, UPDATE_HISTORY))
+        for i in range(entries.Count):
+            e = entries.Item(i)
+            history.append(
+                {"date": e.Date, "operation": int(e.Operation), "result": int(e.ResultCode)}
+            )
+    hotfixes: list[dict[str, Any]] = []
+    if not history:
+        hotfixes = [
+            {"installed": r.get("InstalledOn")}
+            for r in wmi.query("SELECT HotFixID, InstalledOn FROM Win32_QuickFixEngineering")
+        ]
+    found = newest_update(history, hotfixes, dt.datetime.now(dt.UTC))
+    return [found] if found else []
+
+
+GUEST_RID = 501
+UF_ACCOUNTDISABLE = 0x2
+
+
+def _guest() -> list[dict[str, Any]]:
+    """The built-in Guest account (RID 501, whatever it is called)."""
+    import win32net
+
+    resume = 0
+    while True:
+        users, _, resume = win32net.NetUserEnum(None, 3, 0, resume)
+        for u in users:
+            if int(u.get("user_id") or 0) == GUEST_RID:
+                flags = int(u.get("flags") or 0)
+                return [
+                    {"name": str(u.get("name") or ""), "enabled": not flags & UF_ACCOUNTDISABLE}
+                ]
+        if not resume:
+            return []
+
+
 COLLECTORS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("route", _route),
     ("gpu", _gpu),
@@ -820,7 +991,18 @@ COLLECTORS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("tailscale", _tailscale),
     ("tailnet_lock", _tailnet_lock),
     ("admins", _admins),
+    ("rdp_users", _rdp_users),
+    ("tamper", _tamper),
+    ("net_profiles", _net_profiles),
+    ("bitlocker", _bitlocker),
+    ("smb1", _smb1),
+    ("updates", _updates),
+    ("guest", _guest),
 )
+
+
+def _first(rows: list[Any] | None) -> Any:
+    return rows[0] if rows else None
 
 
 def collect_system(ctx: Context) -> tuple[SystemInfo, list[str]]:
@@ -863,6 +1045,13 @@ def collect_system(ctx: Context) -> tuple[SystemInfo, list[str]]:
         tailscale=tail[0] if tail else None,
         tailnet_lock=lock[0] if lock else None,
         admins=data.get("admins"),
+        rdp_users=data.get("rdp_users"),
+        tamper_protected=_first(data.get("tamper")),
+        net_profiles=data.get("net_profiles", []),
+        bitlocker=data.get("bitlocker", []),
+        smb1=_first(data.get("smb1")),
+        updates=_first(data.get("updates")),
+        guest=_first(data.get("guest")),
     )
     try:
         info.task_acls = task_acls(info.tasks)
@@ -1019,6 +1208,8 @@ APPINIT = r"Software\Microsoft\Windows NT\CurrentVersion\Windows"
 INTERNET_SETTINGS = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 TERMINAL_SERVER = r"System\CurrentControlSet\Control\Terminal Server"
 RDP_TCP = TERMINAL_SERVER + r"\WinStations\RDP-Tcp"
+UAC_POLICY = r"Software\Microsoft\Windows\CurrentVersion\Policies\System"
+LSA = r"System\CurrentControlSet\Control\Lsa"
 
 
 def _reg_values(hive: str, key: str) -> dict[str, Any]:
@@ -1087,6 +1278,8 @@ def read_registry() -> dict[str, Any]:
             for k, v in _reg_values(_HKLM, RDP_TCP).items()
             if k in ("UserAuthentication", "PortNumber", "SecurityLayer")
         },
+        "uac": {k: v for k, v in _reg_values(_HKLM, UAC_POLICY).items() if k == "EnableLUA"},
+        "lsa": {k: v for k, v in _reg_values(_HKLM, LSA).items() if k == "RunAsPPL"},
     }
 
 
@@ -1351,6 +1544,31 @@ def tailnet_peers(
     return peers, table_
 
 
+def group_changes(
+    info: SystemInfo, known: dict[str, Any] | None, now: dt.datetime
+) -> tuple[list[dict[str, str]], dict[str, Any]]:
+    """Members of Administrators and Remote Desktop Users not seen before, and the updated
+    known-members table. A group seen for the first time is recorded, not reported; a
+    group whose members couldn't be read keeps its old entry."""
+    table_ = {g: dict(m) for g, m in (known or {}).items() if isinstance(m, dict)}
+    stamp = now.isoformat(timespec="seconds")
+    new: list[dict[str, str]] = []
+    for group_sid, members in ((ADMINISTRATORS_SID, info.admins), (RDP_USERS_SID, info.rdp_users)):
+        if members is None:
+            continue
+        first = group_sid not in table_
+        seen = table_.setdefault(group_sid, {})
+        for m in members:
+            sid = str(m.get("sid") or "")
+            if not sid:
+                continue
+            if sid not in seen:
+                seen[sid] = {"name": str(m.get("name") or ""), "first_seen": stamp}
+                if not first:
+                    new.append({"group": group_sid, "sid": sid, "name": str(m.get("name") or "")})
+    return new, table_
+
+
 def _apply_signatures(scan: SecurityScan, sigs: dict[str, tuple[str, str]]) -> None:
     for p in scan.processes:
         if p.exe and p.exe.lower() in sigs:
@@ -1437,6 +1655,15 @@ def scan(
         if result.devices:
             result.devices_baselined = table_known is None
             settings.save_state(known_devices=table_)
+
+    if result.info.admins is not None or result.info.rdp_users is not None:
+        known_groups = settings.load_state().get("known_group_members")
+        result.new_members, group_table = group_changes(
+            result.info,
+            known_groups if isinstance(known_groups, dict) else None,
+            dt.datetime.now(),
+        )
+        settings.save_state(known_group_members=group_table)
 
     known_peers = settings.load_state().get("known_tailnet_peers")
     peers_known = known_peers if isinstance(known_peers, dict) else None
